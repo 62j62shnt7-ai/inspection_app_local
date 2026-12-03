@@ -55,14 +55,14 @@ test('view switching leaves nested content regions available inside the active v
  assert.equal(top.hidden,false);assert.equal(nested.hidden,false);
 });
 function importContext(){
- function node(tag='div',text=''){return {tagName:tag,textContent:text,children:[],hidden:false,disabled:false,value:'merge',checked:false,classList:{toggle(){}},append(...xs){this.children.push(...xs)},replaceChildren(...xs){this.children=xs},setAttribute(){}}}
- const nodes={};const ctx=vm.createContext({$:s=>nodes[s]??=node(),el:node,importInfo:{format:'legacy',sheets:[{name:'FLs',role:'assets'},{name:'Coolers',role:'reference'}]},importSelection:new Set(['FLs','Coolers']),previewToken:'old',importGeneration:0,importBusy:false,importReview:{partial:false,token:null,conflicts:[],decisions:new Map(),dirty:new Set()}});
- for(const name of ['invalidateImportPreview','updateImportSelection','renderImportSheets','importSelectionNames','importResponseIsCurrent','rememberImportDraft','restoreImportDraft','clearImportDraft'])vm.runInContext(getFunction(name),ctx);
+ function node(tag='div',text=''){return {tagName:tag,textContent:text,children:[],hidden:false,disabled:false,value:'merge',checked:false,dataset:{},classList:{toggle(){}},append(...xs){this.children.push(...xs)},prepend(...xs){this.children.unshift(...xs)},replaceChildren(...xs){this.children=xs},setAttribute(){}}}
+ const nodes={};const ctx=vm.createContext({$:s=>s==='#import-mode-impact'?(nodes[s]??null):(nodes[s]??=node()),el:node,importInfo:{format:'legacy',sheets:[{name:'FLs',role:'assets'},{name:'Coolers',role:'reference'}]},importSelection:new Set(['FLs','Coolers']),previewToken:'old',importGeneration:0,importBusy:false,importReview:{partial:false,token:null,conflicts:[],decisions:new Map(),dirty:new Set()}});
+ for(const name of ['invalidateImportPreview','updateImportSelection','selectedImportMode','updateImportMode','renderImportSheets','importSelectionNames','importResponseIsCurrent','rememberImportDraft','restoreImportDraft','clearImportDraft','stageImportChoices','simpleImportPair','importPairActions','renderImportPairChoice'])vm.runInContext(getFunction(name),ctx);
  return {ctx,nodes};
 }
 test('excluding a tab invalidates preview and prevents partial replace',()=>{
  const {ctx,nodes}=importContext();ctx.renderImportSheets();ctx.updateImportSelection('Coolers',false);
- assert.equal(ctx.previewToken,null);assert.equal(nodes['#apply'].hidden,true);assert.equal(nodes['#import-mode'].disabled,true);assert.equal(nodes['#import-mode'].value,'merge');
+ assert.equal(ctx.previewToken,null);assert.equal(nodes['#apply'].hidden,true);assert.equal(nodes['#import-mode-replace'].disabled,true);assert.equal(ctx.selectedImportMode(),'merge');
  assert.deepEqual(Array.from(ctx.importSelectionNames()),['FLs']);
 });
 test('draft import choices restore only against the same source scope and valid candidates',()=>{
@@ -81,7 +81,7 @@ test('choosing a duplicate action hides import and retains the server review tok
  vm.runInContext(getFunction('updateImportDecision'),ctx);ctx.updateImportDecision('row-1','skip');
  assert.equal(ctx.previewToken,null);assert.equal(nodes['#apply'].hidden,true);assert.equal(ctx.importReview.token,'review-base');
  assert.equal(ctx.importReview.decisions.get('row-1').action,'skip');assert.equal(ctx.importReview.dirty.has('row-1'),true);
- assert.equal(nodes['#import-mode'].value,'merge');assert.equal(nodes['#import-mode'].disabled,true);
+ assert.equal(ctx.selectedImportMode(),'merge');assert.equal(nodes['#import-mode-replace'].disabled,true);
 });
 test('existing asset decisions carry the selected target and can be returned to review',()=>{
  const {ctx}=importContext();ctx.importReview={token:'base',conflicts:[{row_key:'row'}],decisions:new Map(),dirty:new Set(),partial:false};
@@ -100,25 +100,56 @@ test('completed upload preview renders actionable duplicate controls after busy 
  const all=node=>[node,...node.children.flatMap(all)];const decision=all(nodes['#import-result']).find(n=>n.tagName==='select');
  assert.ok(decision);assert.equal(decision.disabled,false);assert.equal(ctx.importBusy,false);assert.equal(nodes['#apply'].hidden,true);
 });
-test('shared identities render together without preselecting either decision',()=>{
- const {ctx}=importContext();ctx.resolveImportPreview=()=>{};
+test('simple pairs choose one and skip the other, or keep both as separate assets',()=>{
+ const {ctx,nodes}=importContext();ctx.resolveImportPreview=()=>{};
  for(const name of ['importEvidence','renderImportConflicts'])vm.runInContext(getFunction(name),ctx);
  const common={source_sheet:'FLs',asset:{name:'Line'},inspections:[],notes:[],reasons:['Duplicate'],candidates:[],resolved:false};
  const rows=[{...common,row_key:'a',source_row:4,duplicate_group:'a'},{...common,row_key:'other',source_row:10},{...common,row_key:'b',source_row:7,duplicate_group:'a'}];
+ ctx.importReview.conflicts=rows;
  const out=ctx.el('div');ctx.renderImportConflicts(out,{conflicts:rows,unresolved_count:3});
  const all=node=>[node,...node.children.flatMap(all)];
  const paired=all(out).filter(node=>node.tagName==='div'&&node.textContent===null&&node.children.length===2&&node.children.every(n=>n.tagName==='article'));
  assert.equal(paired.length,1);
- assert.deepEqual(paired[0].children.map(card=>card.children[0].textContent),['FLs · Excel row 4','FLs · Excel row 7']);
- assert.deepEqual(all(out).filter(node=>node.tagName==='select').map(node=>node.value),['','','']);
+ assert.deepEqual(paired[0].children.map(card=>card.children.find(n=>n.tagName==='h4').textContent),['FLs · Excel row 4','FLs · Excel row 7']);
+ assert.deepEqual(all(out).filter(node=>node.tagName==='select').map(node=>node.value),['']);
+ const radios=all(out).filter(node=>node.type==='radio');
+ assert.deepEqual(radios.map(n=>n.value),['both','a','b']);
+ assert.ok(radios.every(n=>!n.checked&&n.name==='import-pair-a'));
+ const choose=pick=>{const radio=radios.find(n=>n.value===pick);radio.checked=true;radio.onchange();assert.equal(ctx.previewToken,null);assert.equal(nodes['#apply'].hidden,true)};
+ choose('a');assert.deepEqual([...ctx.importReview.decisions].map(([key,v])=>[key,v.action]),[['a','separate'],['b','skip']]);
+ choose('b');assert.deepEqual([...ctx.importReview.decisions].map(([key,v])=>[key,v.action]),[['a','skip'],['b','separate']]);
+ choose('both');assert.deepEqual([...ctx.importReview.decisions].map(([key,v])=>[key,v.action]),[['a','separate'],['b','separate']]);
+ assert.deepEqual(radios.filter(n=>n.checked).map(n=>n.value),['both']);
+ assert.equal(ctx.importReview.decisions.has('other'),false);
 });
-test('an empty master preselects only recognized asset tabs in an original workbook',()=>{
- const ctx=vm.createContext({});vm.runInContext(getFunction('defaultImportSelection'),ctx);
+test('pairs with a possible existing asset keep their individual matching controls',()=>{
+ const {ctx}=importContext();
+ assert.equal(ctx.simpleImportPair([{duplicate_group:'a',candidates:[]},{duplicate_group:'a',candidates:[{id:'existing'}]}],new Map()),false);
+});
+test('every new original workbook selects only recognized asset tabs, regardless of master contents',async()=>{
+ const {ctx,nodes}=importContext();
+ vm.runInContext(getFunction('defaultImportSelection'),ctx);vm.runInContext('async '+getFunction('inspectImportFile'),ctx);
  const sheets=[{name:'FLs',role:'assets'},{name:'OP Dead Legs',role:'reference'},{name:'Unrecognized',role:'unsupported'}];
- assert.deepEqual([...ctx.defaultImportSelection({format:'legacy',sheets},true)],['FLs']);
- assert.deepEqual([...ctx.defaultImportSelection({format:'legacy',sheets},false)],sheets.map(x=>x.name));
- assert.deepEqual([...ctx.defaultImportSelection({format:'legacy',sheets:sheets.slice(1)},true)],[]);
- assert.deepEqual([...ctx.defaultImportSelection({format:'cleaned',sheets:[{name:'Assets',role:'linked'}]},true)],['Assets']);
+ ctx.message=()=>{};let info={format:'legacy',sheets,empty_master:true};ctx.api=async()=>info;
+ ctx.renderImportSheets();nodes['#file']={files:[{arrayBuffer:async()=>new ArrayBuffer(0)}]};
+ await ctx.inspectImportFile();assert.deepEqual(Array.from(ctx.importSelectionNames()),['FLs']);
+ ctx.updateImportSelection('OP Dead Legs',true);assert.deepEqual(Array.from(ctx.importSelectionNames()),['FLs','OP Dead Legs']);
+ info={...info,empty_master:false};await ctx.inspectImportFile();assert.deepEqual(Array.from(ctx.importSelectionNames()),['FLs']);
+ info={...info,sheets:sheets.slice(1)};await ctx.inspectImportFile();assert.equal(ctx.importSelection.size,0);assert.equal(nodes['#preview'].disabled,true);
+ info={format:'cleaned',sheets:[{name:'Assets',role:'linked'}]};await ctx.inspectImportFile();
+ assert.equal(ctx.importSelectionNames(),null);assert.equal(nodes['#import-tabs'].hidden,true);assert.equal(nodes['#import-mode-replace'].disabled,false);
+});
+test('import mode shows the affected assets, forces merge for partial imports, and supports full resumed imports',()=>{
+ const {ctx,nodes}=importContext();
+ nodes['#import-mode-impact']={dataset:{retained:'2'},classList:{toggle(){}}};
+ ctx.updateImportMode();assert.match(nodes['#import-mode-impact'].textContent,/keep 2 existing assets/);
+ nodes['#import-mode-replace'].checked=true;ctx.updateImportMode();
+ assert.match(nodes['#import-mode-impact'].textContent,/remove 2 existing assets/);assert.match(nodes['#apply'].textContent,/Replace master/);
+ ctx.updateImportSelection('Coolers',false);
+ assert.equal(ctx.selectedImportMode(),'merge');assert.equal(nodes['#import-mode-replace'].disabled,true);
+ assert.match(nodes['#import-mode-help'].textContent,/excluded/);
+ ctx.importInfo=null;ctx.importReview={token:'resumed',partial:true};ctx.updateImportMode();assert.equal(nodes['#import-mode-replace'].disabled,true);
+ ctx.importReview.partial=false;ctx.updateImportMode();assert.equal(nodes['#import-mode-replace'].disabled,false);
 });
 test('first import audit makes unclassified source evidence and schedule blockers visible',()=>{
  const {ctx}=importContext();vm.runInContext(getFunction('renderFirstImportAudit'),ctx);
@@ -256,7 +287,7 @@ test('source navigation exits both reconciliation-only views',()=>{
 
 test('dashboard summary and aging cards exit reconciliation restrictions',()=>{
  function node(){return {value:'',children:[],dataset:{},classList:{add(){}},append(...xs){this.children.push(...xs)},replaceChildren(...xs){this.children=xs},setAttribute(){}}}
- const nodes={};const ctx=vm.createContext({$:s=>nodes[s]??=node(),assets:[],onlyRecentRecon:true,onlyConfirmedRecon:true,assetPage:4,Date,el:()=>node(),active:()=>true,applicable:()=>true,currentMonth:()=> '2026-11',addMonths:()=> '2027-02',queuePanel:()=>node(),renderSheetShortcuts(){},show(){}});
+ const nodes={};const ctx=vm.createContext({$:s=>s==='#import-mode-impact'?(nodes[s]??null):(nodes[s]??=node()),assets:[],onlyRecentRecon:true,onlyConfirmedRecon:true,assetPage:4,Date,el:()=>node(),active:()=>true,applicable:()=>true,currentMonth:()=> '2026-11',addMonths:()=> '2027-02',queuePanel:()=>node(),renderSheetShortcuts(){},show(){}});
  vm.runInContext(getFunction('renderDashboard'),ctx);ctx.renderDashboard();
  for(const card of [...nodes['#cards'].children,...nodes['#aging-panel'].children[1].children]){
   ctx.onlyRecentRecon=true;ctx.onlyConfirmedRecon=true;ctx.assetPage=4;card.onclick();

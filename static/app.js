@@ -204,6 +204,24 @@ let importReview={token:null,conflicts:[],decisions:new Map(),dirty:new Set(),pa
 function importSelectionNames(){return importInfo?.format==='legacy'?importInfo.sheets.filter(s=>importSelection.has(s.name)).map(s=>s.name):null}
 function importResponseIsCurrent(generation,file){return generation===importGeneration&&file===importFile}
 function invalidateImportPreview(){importGeneration++;previewToken=null;importBusy=false;importReview={token:null,conflicts:[],decisions:new Map(),dirty:new Set(),partial:false};$('#apply').hidden=true;$('#import-result').replaceChildren()}
+function selectedImportMode(){return $('#import-mode-replace').checked?'replace':'merge'}
+function updateImportMode(){
+ const legacy=importInfo?.format==='legacy',excluded=legacy&&importSelection.size<importInfo.sheets.length;
+ const partial=excluded||!!importReview.partial,replace=$('#import-mode-replace');
+ replace.disabled=(!importInfo&&!importReview.token)||partial;
+ if(replace.disabled){replace.checked=false;$('#import-mode-merge').checked=true}
+ const limits=excluded?'Replace is unavailable while any workbook tab is excluded.':partial?'Replace is unavailable when incoming rows are skipped.':'';
+ $('#import-mode-help').textContent=[limits,'Both modes protect verified fields on matching assets and make a backup before applying.'].filter(Boolean).join(' ');
+ const impact=$('#import-mode-impact');
+ if(impact){
+  const count=Number(impact.dataset.retained),label=count===1?'1 existing asset':count+' existing assets';
+  impact.textContent=selectedImportMode()==='replace'?('Replace will remove '+label+' not in this workbook and clear previous import reference data.'):('Merge will keep '+label+' not in this import.');
+  impact.classList.toggle('error',selectedImportMode()==='replace');
+ }
+ $('#apply').textContent=selectedImportMode()==='replace'?'Replace master from workbook':'Apply update to master';
+}
+$('#import-mode-merge').onchange=updateImportMode;
+$('#import-mode-replace').onchange=updateImportMode;
 function resetImportState(clearFile=false){
  invalidateImportPreview();
  if(clearFile){importFile=null;importInfo=null;importSelection.clear();$('#file').value='';$('#import-file-status').textContent=''}
@@ -214,7 +232,7 @@ function renderImportSheets(){
  if(typeof renderImportProgress==='function')renderImportProgress();
  const box=$('#import-tabs'),list=$('#import-tab-list');list.replaceChildren();box.hidden=importInfo?.format!=='legacy';
  const legacy=importInfo?.format==='legacy',partial=legacy&&(importSelection.size<importInfo.sheets.length||importReview.partial);
- $('#import-mode').disabled=!!partial;if(partial)$('#import-mode').value='merge';
+ updateImportMode();
  $('#import-selection-help').textContent=partial?'Excluded tabs and skipped rows contribute no imported assets. Merge retains existing records. Replace is unavailable for partial imports.':'All tabs included. Reference-only tabs preserve cell values without creating assets.';
  $('#preview').disabled=importBusy||!importInfo||(legacy&&importSelection.size===0);
  if(!legacy)return;
@@ -223,15 +241,15 @@ function renderImportSheets(){
  $('#import-deselect-all').onclick=()=>{importSelection.clear();invalidateImportPreview();renderImportSheets()};
  $('#import-tab-count').textContent=`${importSelection.size} of ${importInfo.sheets.length} tabs included`;
 }
-function defaultImportSelection(info,masterEmpty){
- const sheets=info.format==='legacy'&&masterEmpty?info.sheets.filter(sheet=>sheet.role==='assets'):info.sheets;
+function defaultImportSelection(info){
+ const sheets=info.format==='legacy'?info.sheets.filter(sheet=>sheet.role==='assets'):info.sheets;
  return new Set(sheets.map(sheet=>sheet.name));
 }
 async function inspectImportFile(){
  invalidateImportPreview();importFile=$('#file').files[0]||null;importInfo=null;importSelection.clear();renderImportSheets();message('');
  $('#import-file-status').textContent='';if(!importFile)return;
  const file=importFile,generation=importGeneration;importBusy=true;$('#preview').disabled=true;$('#import-file-status').textContent='Reading workbook tabs…';
- try{const info=await api('/api/import/inspect',{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:await file.arrayBuffer()});if(!importResponseIsCurrent(generation,file))return;importInfo=info;const emptyMaster=info.empty_master??assets.length===0;importSelection=defaultImportSelection(info,emptyMaster);$('#import-file-status').textContent=info.format==='legacy'?(emptyMaster?(importSelection.size?'Cleaned asset tabs selected for first import. Reference-only and unsupported tabs are unchecked.':'No recognized asset tabs found. Nothing is selected for first import.'):'Original workbook recognized. Choose tabs below, then preview.'):'Cleaned workbook recognized. Its linked tables are imported together.';importBusy=false;renderImportSheets()}
+ try{const info=await api('/api/import/inspect',{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:await file.arrayBuffer()});if(!importResponseIsCurrent(generation,file))return;importInfo=info;importSelection=defaultImportSelection(info);$('#import-file-status').textContent=info.format==='legacy'?(importSelection.size?'Cleaned asset tabs selected. Reference-only and unsupported tabs are unchecked.':'No recognized asset tabs found. Nothing is selected.'):'Cleaned workbook recognized. Its linked tables are imported together.';importBusy=false;renderImportSheets()}
  catch(err){if(importResponseIsCurrent(generation,file)){$('#import-file-status').textContent='';importBusy=false;message(err.message,true);renderImportSheets()}}
 }
 $('#file').onchange=inspectImportFile;
@@ -244,7 +262,7 @@ async function previewImportFile(){
  finally{if(importResponseIsCurrent(generation,file)){importBusy=false;renderImportSheets()}}
 }
 $('#preview').onclick=previewImportFile;
-$('#apply').onclick=async()=>{const mode=$('#import-mode').value;if(!confirm(mode==='replace'?'Replace the database with this workbook? Assets missing from the workbook and imported reference data will be removed. A backup is created first.':'Apply this import? Accepted matching assets will be updated. Verified corrections are protected and incoming differences are flagged. A backup is created first.'))return;try{let result=await api('/api/import/apply',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:previewToken,mode,acknowledge_coverage:!!$('#import-coverage-ack')?.checked})});resetImportState();await load();message(`Imported ${result.imported} assets.`);show('dashboard');message(`Imported ${result.imported} assets.`)}catch(err){message(err.message,true)}};
+$('#apply').onclick=async()=>{const mode=selectedImportMode();if(!confirm(mode==='replace'?'Replace the database with this workbook? Assets missing from the workbook and imported reference data will be removed. A backup is created first.':'Apply this import? Accepted matching assets will be updated. Verified corrections are protected and incoming differences are flagged. A backup is created first.'))return;try{let result=await api('/api/import/apply',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:previewToken,mode,acknowledge_coverage:!!$('#import-coverage-ack')?.checked})});resetImportState();await load();message(`Imported ${result.imported} assets.`);show('dashboard');message(`Imported ${result.imported} assets.`)}catch(err){message(err.message,true)}};
 $('#backup').onclick=async()=>{try{let r=await api('/api/backup',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});message('Backup saved: '+r.path)}catch(err){message(err.message,true)}};
 function exportAssets(list,filename){let rows=[['Asset ID','Asset','Tag','Source','Service','OSI next','Internal next']];for(const a of list){let osi=(a.inspections||[]).find(i=>i.inspection_type==='OSI'),internal=(a.inspections||[]).find(i=>i.inspection_type==='Internal');rows.push([a.id,a.name,a.tag_original,a.source_sheet,a.service_status_original,osi?due(osi):'',internal?due(internal):''])}const csv=rows.map(r=>r.map(x=>{let v=String(x??'');if(/^\s*[=+\-@]/.test(v))v="'"+v;return '"'+v.replaceAll('"','""')+'"'}).join(',')).join('\r\n');let url=URL.createObjectURL(new Blob(['\ufeff',csv],{type:'text/csv;charset=utf-8'}));let link=el('a');link.href=url;link.download=filename;link.click();setTimeout(()=>URL.revokeObjectURL(url),1000)}
 $('#csv').onclick=()=>exportAssets(assets.filter(matches),'inspection-assets.csv');
@@ -329,17 +347,65 @@ function restoreImportDraft(review){
  }catch{}
 }
 function updateImportDecision(key,value){
- if(importBusy)return;
- if(!importReview.conflicts.some(row=>row.row_key===key))return;
- const decision={row_key:key,action:value.startsWith('match:')?'match':value||'review'};
- if(decision.action==='match')decision.asset_id=value.slice(6);
- importReview.decisions.set(key,decision);importReview.dirty.add(key);
- importGeneration++;previewToken=null;$('#apply').hidden=true;
- if(decision.action==='skip')importReview.partial=true;
- $('#import-resolve').disabled=false;
+ stageImportChoices([[key,value]]);
+}
+function stageImportChoices(choices){
+ if(importBusy||!choices.length)return false;
+ const valid=new Set(importReview.conflicts.map(row=>row.row_key));
+ if(choices.some(([key])=>!valid.has(key)))return false;
+ for(const [key,value] of choices){
+  const decision={row_key:key,action:value.startsWith('match:')?'match':value||'review'};
+  if(decision.action==='match')decision.asset_id=value.slice(6);
+  importReview.decisions.set(key,decision);importReview.dirty.add(key);
+  if(decision.action==='skip')importReview.partial=true;
+ }
+ importGeneration++;previewToken=null;$('#apply').hidden=true;$('#import-resolve').disabled=false;
  const saved=rememberImportDraft(importReview);
  $('#import-resolution-status').textContent=saved?'Choices saved in this browser. Update preview to check them before importing.':'Choices changed. Update preview to check and save them before leaving.';
  renderImportSheets();
+ return true;
+}
+function simpleImportPair(rows,decisions){
+ return rows.length===2&&!!rows[0].duplicate_group&&rows[0].duplicate_group===rows[1].duplicate_group
+  &&rows.every(row=>row.candidates.length===0&&decisions.get(row.row_key)?.action!=='match');
+}
+function importPairActions(rows,pick){
+ if(pick!=='both'&&!rows.some(row=>row.row_key===pick))return [];
+ return rows.map(row=>[row.row_key,pick==='both'||row.row_key===pick?'separate':'skip']);
+}
+function renderImportPairChoice(rows,cards,summaryBox){
+ const chosen=new Map(),radios=new Map();
+ const fieldset=el('fieldset',null,'import-pair-control');
+ fieldset.append(el('legend','Choose which rows to import'),
+  el('p','Keeping one skips the other for this import. Keep both only if they are separate assets. Neither option deletes an existing master record.','muted'));
+ const status=el('p','','import-pair-status');status.setAttribute('role','status');
+ function update(){
+  const actions=rows.map(row=>importReview.decisions.get(row.row_key)?.action);
+  const included=rows.filter((_row,i)=>actions[i]==='separate');
+  const pick=included.length===2?'both':included.length===1&&actions.includes('skip')?included[0].row_key:null;
+  for(const [value,radio] of radios)radio.checked=value===pick;
+  for(const [key,{card,badge}] of chosen){
+   const next=importReview.decisions.get(key)?.action;
+   card.setAttribute('data-pair-state',next==='separate'?'keep':next==='skip'?'skip':'undecided');
+   badge.textContent=next==='separate'?'Keep as a separate asset':next==='skip'?'Skip this import':'Not decided';
+  }
+  status.textContent=pick==='both'?'Both rows will be kept as separate assets.':pick?`Keep Excel row ${included[0].source_row}; skip row ${rows.find(row=>row.row_key!==pick).source_row}.`:
+   actions.every(action=>action==='skip')?'Both rows are currently marked to skip. Choose a new option to change that.':'No complete pair decision selected.';
+ }
+ function radio(label,value){
+  const choice=el('label',null,'import-pair-option'),input=el('input');
+  input.type='radio';input.name='import-pair-'+rows[0].duplicate_group;input.value=value;input.disabled=importBusy;
+  input.onchange=()=>{if(input.checked&&stageImportChoices(importPairActions(rows,value)))update()};
+  choice.append(input,el('span',label));radios.set(value,input);return choice;
+ }
+ fieldset.append(radio('Keep both as separate assets','both'),status);
+ for(const [i,row] of rows.entries()){
+  const card=cards.children[i],badge=el('span','','import-pair-badge');
+  const options=el('div',null,'import-pair-row-choice');
+  options.append(radio(`Keep only row ${row.source_row}`,row.row_key),badge);
+  card.prepend(options);chosen.set(row.row_key,{card,badge});
+ }
+ fieldset.append(cards);summaryBox.append(fieldset);update();
 }
 
 function importEvidence(parent,asset,inspections,notes){
@@ -356,7 +422,7 @@ function importEvidence(parent,asset,inspections,notes){
 function renderImportConflicts(out,result){
  const conflicts=result.conflicts||[];if(!conflicts.length)return;
  const section=el('div',null,'import-conflict-review');
- section.append(el('h2','Resolve duplicate and matching conflicts'),el('p','For each incoming row, choose a separate asset, skip the repeated row, or select the existing asset it should update. Skipping leaves existing records untouched. Verified master values are retained when incoming values differ. Differences remain in Data quality for review.'));
+ section.append(el('h2','Resolve duplicate and matching conflicts'),el('p','For a pair of incoming rows, keep one or both. If a row may match an existing master asset, use its individual choices. Skipping leaves existing records untouched. Verified master values are retained when incoming values differ.'));
  const status=el('p',importReview.dirty.size?'Restored your draft choices. Update preview to check them before importing.':result.unresolved_count?`${result.unresolved_count} rows still need a decision. Compare related rows below, choose an action for each, then update the preview.`:'All identity decisions checked. Review the totals and record changes before importing.');status.id='import-resolution-status';status.setAttribute('role','status');section.append(status);
  const groups=new Map();
  for(const row of conflicts){
@@ -377,12 +443,13 @@ function renderImportConflicts(out,result){
    if(evidence.count>evidence.fields.length)comparison.append(el('p',`${evidence.count-evidence.fields.length} more columns differ. Check the archived source for the full comparison.`));
    group.append(comparison);
   }
-  const cards=el('div',null,related?'import-identity-pair':'');
+  const cards=el('div',null,related?'import-identity-pair':''), paired=simpleImportPair(rows,importReview.decisions);
   for(const row of rows){
   const card=el('article',null,'import-conflict-card');card.classList.toggle('import-conflict-resolved',!!row.resolved);
   card.append(el(related?'h4':'h3',`${row.source_sheet} · Excel row ${row.source_row}`),el('strong',row.asset.name));
   for(const reason of row.reasons)card.append(el('p',reason,'muted'));
   importEvidence(card,row.asset,row.inspections,row.notes);
+  if(!paired){
   const label=el('label',`How should ${row.source_sheet} row ${row.source_row} be imported?`),select=el('select');
   select.setAttribute('aria-label',`Import decision for ${row.source_sheet} row ${row.source_row}`);select.disabled=importBusy;
   for(const [value,text] of [['','Choose an action…'],['separate','Import as a separate asset'],['skip','Skip this incoming row']]){const option=el('option',text);option.value=value;select.append(option)}
@@ -391,9 +458,10 @@ function renderImportConflicts(out,result){
   select.onchange=()=>updateImportDecision(row.row_key,select.value);label.append(select);card.append(label);
   if(row.candidates.length){const existing=el('details',null,'import-existing-matches');existing.append(el('summary',`Compare ${row.candidates.length} possible existing ${row.candidates.length===1?'asset':'assets'}`));
    for(const candidate of row.candidates){const record=el('div',null,'import-existing-record');record.append(el('h4',candidate.name),el('p',`${candidate.id} · ${candidate.source_sheet} · source row ${candidate.source_row||'—'}`));importEvidence(record,candidate,candidate.inspections,candidate.notes);existing.append(record)}card.append(existing)}
+  }
    cards.append(card);
   }
-  group.append(cards);section.append(group);
+  if(paired)renderImportPairChoice(rows,cards,group);else group.append(cards);section.append(group);
  }
  const button=el('button','Update preview');button.type='button';button.id='import-resolve';button.disabled=!importReview.dirty.size;button.onclick=resolveImportPreview;section.append(button);out.append(section);
 }
@@ -406,7 +474,7 @@ function renderFirstImportAudit(out,result){
   el('p',`${audit.assets_with_blockers} proposed assets have quality issues that would keep them out of a trusted snapshot until resolved. Those issues are separate from the identity decisions.`));
  if(result.unresolved_count){
   const jump=el('button','Go to identity decisions','secondary');jump.type='button';
-  jump.onclick=()=>{const first=out.querySelector('.import-conflict-card:not(.import-conflict-resolved) select');first?.focus()};
+  jump.onclick=()=>{const first=out.querySelector('.import-conflict-card:not(.import-conflict-resolved) :is(select,input[type=radio])');first?.focus()};
   panel.append(jump);
  }
  const coverage=el('details');
@@ -440,7 +508,8 @@ function renderImportPreview(result){
  for(const row of importReview.conflicts)if(row.decision)importReview.decisions.set(row.row_key,{row_key:row.row_key,...row.decision});
  if(importReview.draftKey)restoreImportDraft(importReview);
  if(importReview.dirty.size)previewToken=null;
- const out=$('#import-result');out.replaceChildren(el('p',`${result.counts.Assets} assets · ${result.counts['Inspection Plan']} inspections · ${result.additions} new · ${result.updates} matching records reviewed for update · ${result.retained} existing records absent from import (retained in merge)`));
+ const out=$('#import-result');out.replaceChildren(el('p',`${result.counts.Assets} assets · ${result.counts['Inspection Plan']} inspections · ${result.additions} new · ${result.updates} matching records reviewed for update`));
+ const impact=el('p');impact.id='import-mode-impact';impact.dataset.retained=result.retained;impact.setAttribute('role','status');out.append(impact);
  if(result.format==='legacy'){
   out.append(el('p',`Original workbook · ${result.included_sheets.length} tabs included · ${result.excluded_sheets.length} excluded`));
   if(result.excluded_sheets.length)out.append(el('p','Excluded tabs: '+result.excluded_sheets.join(', ')));
@@ -471,7 +540,7 @@ async function resolveImportPreview(){
  const base=importReview.token,key=importReview.draftKey,generation=++importGeneration,file=importFile;
  previewToken=null;$('#apply').hidden=true;importBusy=true;$('#import-resolve').disabled=true;
  $('#import-resolution-status').textContent='Checking your choices…';
- for(const input of document.querySelectorAll('.import-conflict-card select'))input.disabled=true;
+ for(const input of document.querySelectorAll('.import-conflict-card select, .import-pair-control input[type=radio]'))input.disabled=true;
  renderImportSheets();
  try{
   const result=await api('/api/import/resolve',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:base,resolutions})});
@@ -480,7 +549,7 @@ async function resolveImportPreview(){
  }catch(error){
   if(importResponseIsCurrent(generation,file)){
    $('#import-resolution-status').textContent=error.message;message(error.message,true);importBusy=false;
-   $('#import-resolve').disabled=false;for(const input of document.querySelectorAll('.import-conflict-card select'))input.disabled=false;
+   $('#import-resolve').disabled=false;for(const input of document.querySelectorAll('.import-conflict-card select, .import-pair-control input[type=radio]'))input.disabled=false;
   }
  }finally{if(importResponseIsCurrent(generation,file)){importBusy=false;renderImportSheets()}}
 }

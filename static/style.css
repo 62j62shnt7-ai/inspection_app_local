@@ -59,7 +59,10 @@ main{padding:0 28px 56px;margin-top:30px}h1{font-size:27px;font-weight:730;lette
 .import-conflict-review{margin:24px 0}
 .import-conflict-card{margin:16px 0;padding:18px;border:1px solid #a65c63;border-radius:10px;background:rgba(166,92,99,.06)}
 .import-conflict-resolved{border-color:#568774;background:rgba(86,135,116,.06)}
-.import-conflict-card h3{margin-top:0}
+.import-conflict-card h3,.import-conflict-card h4{margin-top:0}
+.import-identity-group{margin:16px 0}
+.import-identity-pair{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:12px}
+.import-identity-pair .import-conflict-card{margin:0;min-width:0;overflow-wrap:anywhere}
 .import-conflict-card label{display:block;margin:18px 0 12px}
 .import-conflict-card select{display:block;width:100%;max-width:100%;margin-top:8px}
 .import-evidence{display:grid;grid-template-columns:minmax(100px,160px) minmax(0,1fr);gap:6px 16px;margin:14px 0;font-size:13px}
@@ -391,3 +394,34 @@ html,body{max-width:100%;overflow-x:clip}
 .recon-master-actions [role=alert]:empty{display:none}
 
 .recon-sheet-done td:first-child{border-left:4px solid var(--accent,#23856b)}
+
+.recon-field[hidden]{display:none}
+
+.recon-guide-launch{display:flex;align-items:center;flex-wrap:wrap;gap:8px 14px;margin:14px 0}.recon-guide-note{border-inline-start:3px solid #568774;padding:8px 12px;margin:0 0 12px}.recon-guide-note p{margin:5px 0 0}.recon-conflicts button{margin:0 8px 8px 0}
+
+.recon-field[data-review-state=proposed],.recon-field[data-review-state=selected],.recon-field[data-review-state=blocked]{border-inline-start:4px solid var(--recon-cue-line);padding-inline-start:10px}
+.recon-field[data-review-state=proposed]{--recon-cue-line:#50b9cc;--recon-cue-text:#acf1fa}
+.recon-field[data-review-state=selected]{--recon-cue-line:#79c69a;--recon-cue-text:#c5f8d6}
+.recon-field[data-review-state=blocked]{--recon-cue-line:#e6aa60;--recon-cue-text:#ffe0b5}
+.recon-field-cue{color:var(--recon-cue-text,currentColor);font-weight:700;font-size:.85em}
+:root[data-theme=light] .recon-field[data-review-state=proposed]{--recon-cue-line:#007b88;--recon-cue-text:#065c66}
+:root[data-theme=light] .recon-field[data-review-state=selected]{--recon-cue-line:#217a4c;--recon-cue-text:#175337}
+:root[data-theme=light] .recon-field[data-review-state=blocked]{--recon-cue-line:#ab610d;--recon-cue-text:#844600}
+
+.first-import-audit{border:1px solid currentColor;border-radius:8px;padding:14px;margin:16px 0}.first-import-audit h2{margin-top:0}.first-import-audit details{margin:12px 0}.first-import-audit details>summary{font-weight:700;cursor:pointer}.import-audit-row,.import-audit-priority{margin:9px 0;padding:8px 12px;border-inline-start:3px solid #568774}.import-audit-priority{border-inline-start-color:#ab610d}.first-import-audit p{margin:5px 0;overflow-wrap:anywhere}.import-audit-source{font-size:.9em}
+
+.recon-provenance-field{flex:1;min-width:0;margin:7px 0}
+.recon-provenance-field h4{margin:10px 0 6px}
+.recon-provenance{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:9px;margin:7px 0;align-items:stretch}
+.recon-provenance>div{min-width:0;overflow-wrap:anywhere;padding:9px;border:1px solid #42596a;border-radius:6px;background:#15252e}
+.recon-provenance .recon-value-source{border-top:3px solid #50b9cc}
+.recon-provenance .recon-value-write{border-top:3px solid #79c69a}
+.recon-value-text{margin:6px 0;white-space:pre-wrap;max-height:12rem;overflow:auto}
+.recon-value-text:has(input,textarea){max-height:none;overflow:visible}
+.recon-value-text input:not([type=checkbox]),.recon-value-text textarea{width:100%;max-width:100%}
+.recon-provenance small{display:block;margin-top:5px}
+.recon-field[data-review-state=blocked] .recon-value-write{border-top-color:#e6aa60}
+:root[data-theme=light] .recon-provenance>div{background:#f4f8fa;border-color:#b3c7d1;color:#1a3542}
+:root[data-theme=light] .recon-provenance .recon-value-source{border-top-color:#007b88}
+:root[data-theme=light] .recon-provenance .recon-value-write{border-top-color:#217a4c}
+@media(max-width:660px){.recon-provenance{grid-template-columns:1fr}}

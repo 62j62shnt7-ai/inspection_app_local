@@ -4,6 +4,66 @@ const fs=require('node:fs'),vm=require('node:vm');
 const source=fs.readFileSync('static/reconciliation.js','utf8');
 function fn(name){let start=source.indexOf('function '+name+'('),depth=0,open=false;assert.notEqual(start,-1);for(let i=source.indexOf('{',start);i<source.length;i++){if(source[i]==='{'){depth++;open=true}if(source[i]==='}'&&!--depth&&open)return source.slice(start,i+1)}throw Error('function not closed')}
 function context(rows,assets){const ctx=vm.createContext({reconRows:rows,assets});for(const name of ['reconAsset','reconConflict','reconStatus'])vm.runInContext(fn(name),ctx);return ctx}
+test('only a single exact candidate is initially selected',()=>{
+ const ctx=vm.createContext({});vm.runInContext(fn('automaticReconChoice'),ctx);
+ assert.equal(ctx.automaticReconChoice([{id:'a',evidence:'Exact tag'}]),'a');
+ assert.equal(ctx.automaticReconChoice([{id:'a',evidence:'Review well-code match'}]),null);
+ assert.equal(ctx.automaticReconChoice([{id:'a',evidence:'Similar description (95%)'}]),null);
+ assert.equal(ctx.automaticReconChoice([{id:'a',evidence:'Exact tag'},{id:'b',evidence:'Exact tag'}]),null);
+});
+test('rows say whether to choose an asset, search, or choose scope',()=>{
+ const ctx=context([],[]);
+ assert.equal(ctx.reconStatus({candidates:[{id:'a'}]}),'possible');
+ assert.equal(ctx.reconStatus({candidates:[]}),'unmatched');
+ assert.equal(ctx.reconStatus({chosen:'a',candidates:[]}),'scope_review');
+});
+test('guided review opens blockers first, skips only for this pass and reports open rows',()=>{
+ const closed=[],focused=[],opened=[],messages=[];
+ const rows=[{status:'up_to_date'},{status:'possible'},{status:'conflict'},{status:'update_available'},{status:'scope_review'}];
+ const ctx=vm.createContext({reconRows:rows,reconStatus:row=>row.status,openRecon:row=>opened.push(row),
+  message:text=>messages.push(text),$:id=>id==='#recon-dialog'?{close:()=>closed.push(true)}:{focus:()=>focused.push(id)}});
+ for(const name of ['reconGuideRows','advanceReconGuide'])vm.runInContext(fn(name),ctx);
+ const guide={visited:new Set()};ctx.advanceReconGuide(guide);assert.equal(opened.at(-1),rows[2]);
+ ctx.advanceReconGuide(guide,rows[2]);assert.equal(opened.at(-1),rows[4]);assert.equal(rows[2].status,'conflict');
+ rows[4].status='confirmed';ctx.advanceReconGuide(guide,rows[4]);assert.equal(opened.at(-1),rows[1]);
+ ctx.advanceReconGuide(guide,rows[1]);assert.equal(closed.length,1);assert.equal(focused.length,1);
+ assert.match(messages[0],/^2 rows still need review/);assert.equal(rows[1].status,'possible');
+});
+test('field cue distinguishes proposals, staged decisions, blocked dates and older evidence',()=>{
+ const ctx=vm.createContext({});vm.runInContext(fn('reconFieldCue'),ctx);
+ assert.equal(ctx.reconFieldCue({proposed:true})[0],'proposed');
+ assert.equal(ctx.reconFieldCue({selected:true,proposed:true})[0],'selected');
+ assert.match(ctx.reconFieldCue({blocked:true,proposed:true})[1],/scope or completion/);
+ assert.match(ctx.reconFieldCue({older:true})[1],/older source date/i);
+});
+test('provenance distinguishes the master date, raw worksheet value and editable write',()=>{
+ const element=(tag,text,cls)=>({tag,text,cls,children:[],append(...nodes){this.children.push(...nodes)}});
+ const ctx=vm.createContext({el:element});for(const name of ['reconSavedValue','reconSourceValue','reconProvenance'])vm.runInContext(fn(name),ctx);
+ const asset={inspections:[{inspection_type:'OSI',next_inspection_month:'2027-04'}]};
+ const row={next_original:'Jun 2028',next_month:'2028-06',planned_original:'Apr 2028',last_date_role:'historical',last_original:'2025-06-10'};
+ const p=ctx.reconProvenance(row,asset,'OSI','next_inspection_month','2028-07');
+ assert.equal(p.saved.text,'2027-04');
+ assert.match(p.layout.children[1].children[1].text,/Explicit next due: Jun 2028.*Planned date \(reference only\): Apr 2028/s);
+ assert.equal(p.write.text,'2028-07');
+ assert.equal(ctx.reconSourceValue(row,'last_inspection_month'),'Historical last inspection: 2025-06-10');
+ assert.match(ctx.reconSourceValue({planned_original:'Apr 2028'},'next_inspection_month'),/^No explicit next due date/);
+});
+test('raw remarks stay distinct from saved notes and the text that will be appended',()=>{
+ const ctx=vm.createContext({});for(const name of ['reconSavedValue','reconSourceValue'])vm.runInContext(fn(name),ctx);
+ assert.equal(ctx.reconSavedValue({notes:[{note_text:'Already recorded'}]},'remarks','OSI'),'Already recorded');
+ assert.equal(ctx.reconSourceValue({remarks:'Scope note',final_remarks:'Final report note'},'remark'),'Scope & remarks: Scope note\nFinal remarks: Final report note');
+ assert.match(ctx.reconSourceValue({progress:'Hold'},'service_status_original'),/^No dedicated service status supplied.\nProgress: Hold/);
+});
+test('date gate names the exact workbook evidence and separates issued reports',()=>{
+ const ctx=vm.createContext({});vm.runInContext(fn('reconCompletionBlock'),ctx);
+ const text=ctx.reconCompletionBlock({completion_status:'unknown',report:'Issued',
+  completion_evidence:[{column:'ut progress',value:'Hold\nExact location unknown'}]});
+ assert.match(text,/UT progress: Hold Exact location unknown/);
+ assert.match(text,/Report issued is separate/);
+ assert.match(text,/actual inspection date/);
+ assert.match(ctx.reconCompletionBlock({completion_status:'unknown',completion_evidence:[{column:'completion status',value:''}]}),/completion status: \(blank\)/);
+ assert.equal(ctx.reconCompletionBlock({completion_status:'done'}),'');
+});
 test('duplicate plan items stay conflicts even after confirming',()=>{const a={identifier:'V-1',inspection_type:'OSI',chosen:'1',confirmed:true,candidates:[]},b={...a};const ctx=context([a,b],[{id:'1',family:'Vessel'}]);assert.equal(ctx.reconStatus(a),'conflict');b.excluded=true;assert.equal(ctx.reconStatus(a),'confirmed')});
 test('internal inspection matched to a line is a conflict',()=>{const row={identifier:'L1',inspection_type:'Internal',chosen:'1',confirmed:true,candidates:[]};const ctx=context([row],[{id:'1',family:'Flowline'}]);assert.equal(ctx.reconStatus(row),'conflict')});
 test('opening a reconciliation row supports a remarks text area',()=>{
@@ -11,7 +71,7 @@ test('opening a reconciliation row supports a remarks text area',()=>{
  function element(tag,text){let n={tagName:tag,textContent:text,value:'',children:[],setAttribute(){},scrollIntoView(){},append(...xs){this.children.push(...xs)},replaceChildren(...xs){this.children=xs},showModal(){opened=true}};Object.defineProperty(n,'firstChild',{get(){return this.children[0]}});Object.defineProperty(n,'type',{set(v){if(tag==='textarea')throw TypeError('textarea type is read-only')},get(){return ''}});return n}
  const row={row:3,identifier:'V1',description:'Vessel',scope:'OSI',inspection_type:'OSI',candidates:[],changes:{}};
  const ctx=vm.createContext({assets:[],reconRows:[row],el:element,$:selector=>nodes[selector]??=(element('div')),reconConflict:()=>false,reconConflictReasons:()=>[],reconComparison:()=>({status:'incomplete',details:[]}),reconMasterPreview:()=>({changes:{}}),reconServiceComparison:()=>({status:'unavailable',sources:[],master:''}),reconRemarkComparison:()=>({status:'unavailable',incoming:[],master:[]}),active:()=>true,searchReconAssets:()=>[],assetDisplayName:a=>a.name,applicable:()=>true,localStorage:{setItem(){}},reconAliases:{},reconKey:()=>'',message(){},persistReconciliation(){},renderRecon(){}});
- vm.runInContext(fn('openRecon'),ctx);ctx.openRecon(row);assert.equal(opened,true)
+ for(const name of ['reconRelatedRows','reconCompletionBlock','reconFieldCue','reconSourceValue','reconSavedValue','reconProvenance','openRecon'])vm.runInContext(fn(name),ctx);ctx.openRecon(row);assert.equal(opened,true)
 });
 test('asset search matches multiple terms across identifiers and ignores archived assets',()=>{
  const ctx=vm.createContext({assets:[{id:'A01-0249',name:'Prod. Tank-T28',tag_original:'T28',record_status:'Active'},{id:'A01-0250',name:'Other tank',record_status:'Archived'}],active:a=>a.record_status!=='Archived',matchesAssetSearch:(a,q)=>q.toLowerCase().split(/\s+/).every(t=>[a.name,a.tag_original,a.id].join(' ').toLowerCase().includes(t))});
@@ -25,7 +85,7 @@ test('changing the inspection type and closing review does not alter a saved dec
  function element(tag,text){const n={tagName:tag,textContent:text,value:'',children:[],setAttribute(){},scrollIntoView(){},append(...xs){this.children.push(...xs)},replaceChildren(...xs){this.children=xs},showModal(){},close(){}};Object.defineProperty(n,'type',{set(){}});controls.push(n);return n}
  const row={row:3,identifier:'V1',description:'Vessel',scope:'OSI',inspection_type:'OSI',candidates:[],changes:{remark:'keep'},confirmed:true};
  const ctx=vm.createContext({assets:[],reconRows:[row],el:element,$:selector=>nodes[selector]??=element('div'),reconConflict:()=>false,reconConflictReasons:()=>[],reconComparison:()=>({status:'incomplete',details:[]}),reconMasterPreview:()=>({changes:{}}),reconServiceComparison:()=>({status:'unavailable',sources:[],master:''}),reconRemarkComparison:()=>({status:'unavailable',incoming:[],master:[]}),active:()=>true,searchReconAssets:()=>[],assetDisplayName:a=>a.name,applicable:()=>true,localStorage:{setItem(){}},reconAliases:{},reconKey:()=>'',message(){},persistReconciliation(){},renderRecon(){}});
- vm.runInContext(fn('openRecon'),ctx);ctx.openRecon(row);let scope=controls.find(n=>n.tagName==='select');scope.value='Internal';scope.onchange();
+ for(const name of ['reconRelatedRows','reconCompletionBlock','reconFieldCue','reconSourceValue','reconSavedValue','reconProvenance','openRecon'])vm.runInContext(fn(name),ctx);ctx.openRecon(row);let scope=controls.find(n=>n.tagName==='select');scope.value='Internal';scope.onchange();
  assert.equal(row.inspection_type,'OSI');assert.equal(row.confirmed,true);assert.equal(row.changes.remark,'keep');
 });
 test('after a successful update reviewed rows remain confirmed and are ready for a new review',()=>{
@@ -46,12 +106,43 @@ test('choosing a different search result and confirming saves the new match',()=
  const assets=[{id:'1',name:'First',family:'Vessel',version:1,inspections:[]},{id:'2',name:'Second',family:'Vessel',version:3,inspections:[]}];
  const row={row:3,identifier:'V1',description:'Vessel',scope:'OSI',inspection_type:'OSI',chosen:'1',confirmed:true,candidates:[],changes:{}};
  const ctx=vm.createContext({assets,reconRows:[row],el:element,$:s=>nodes[s]??=element('div'),reconConflict:()=>false,reconConflictReasons:()=>[],reconComparison:()=>({status:'incomplete',details:[]}),reconMasterPreview:()=>({changes:{}}),reconServiceComparison:()=>({status:'unavailable',sources:[],master:''}),reconRemarkComparison:()=>({status:'unavailable',incoming:[],master:[]}),active:()=>true,searchReconAssets:()=>[assets[1]],assetDisplayName:a=>a.name,applicable:()=>true,localStorage:{setItem(){}},reconAliases:{},reconKey:()=>'',message(){},persistReconciliation(){},renderRecon(){}});
- vm.runInContext(fn('openRecon'),ctx);ctx.openRecon(row);const input=controls.find(n=>n.placeholder==='Search by name, tag, asset number or location');input.value='Second';input.oninput();controls.find(n=>n.tagName==='button'&&n.children.some(c=>c.textContent==='Second')).onclick();controls.find(n=>n.textContent==='Confirm match and selected fields').onclick();assert.equal(row.chosen,'2');assert.equal(row.version,3);
+ for(const name of ['reconRelatedRows','reconCompletionBlock','reconFieldCue','reconSourceValue','reconSavedValue','reconProvenance','openRecon'])vm.runInContext(fn(name),ctx);ctx.openRecon(row);const input=controls.find(n=>n.placeholder==='Search by name, tag, asset number or location');input.value='Second';input.oninput();controls.find(n=>n.tagName==='button'&&n.children.some(c=>c.textContent==='Second')).onclick();controls.find(n=>n.textContent==='Save match and selected changes').onclick();assert.equal(row.chosen,'2');assert.equal(row.version,3);
+});
+test('review-only suggestion can be chosen directly, without staging any field',()=>{
+ const nodes={},controls=[];
+ function element(tag,text){const n={tagName:tag,textContent:text,value:'',children:[],setAttribute(){},scrollIntoView(){},append(...xs){this.children.push(...xs)},replaceChildren(...xs){this.children=xs},showModal(){},close(){}};controls.push(n);return n}
+ const asset={id:'1',name:'Flowline AG-52',family:'Flowline',version:3,inspections:[{inspection_type:'OSI',applicable:'Yes'}]};
+ const row={row:3,description:'AG52',inspection_type:'OSI',completion_status:'done',candidates:[{id:'1',name:asset.name,evidence:'Review well-code match'}],changes:{}};
+ const ctx=vm.createContext({assets:[asset],reconRows:[row],el:element,$:s=>nodes[s]??=element('div'),reconConflict:()=>false,reconConflictReasons:()=>[],reconComparison:()=>({status:'incomplete',details:[]}),reconMasterPreview:(_row,a)=>({changes:a.id?{last_inspection_month:'2026-11'}:{}}),reconServiceComparison:()=>({status:'unavailable',sources:[],master:''}),reconRemarkComparison:()=>({status:'unavailable',incoming:[],master:[]}),active:()=>true,searchReconAssets:()=>[],assetDisplayName:a=>a.name,applicable:()=>true,localStorage:{setItem(){}},reconAliases:{},reconKey:()=>'',message(){},persistReconciliation(){},renderRecon(){}});
+ for(const name of ['reconRelatedRows','reconCompletionBlock','reconFieldCue','reconSourceValue','reconSavedValue','reconProvenance','openRecon'])vm.runInContext(fn(name),ctx);ctx.openRecon(row);
+ controls.find(n=>n.tagName==='button'&&n.children.some(c=>c.textContent===asset.name)).onclick();
+ assert.equal(row.chosen,undefined);
+ assert.ok(controls.some(n=>n.type==='month'&&!n.disabled&&n.value==='2026-11'));
+ assert.ok(controls.filter(n=>n.type==='checkbox').every(n=>!n.checked));
+ const fields=controls.filter(n=>n.tagName==='div'&&n.children[0]?.type==='checkbox');
+ assert.equal(fields.filter(n=>!n.hidden).length,1);
+ controls.find(n=>n.textContent==='Show other fields').onclick();
+ assert.equal(fields.filter(n=>!n.hidden).length,4);
+ controls.find(n=>n.textContent==='Save match and selected changes').onclick();
+ assert.equal(row.chosen,'1');assert.deepEqual(Object.keys(row.changes),[]);
+});
+test('related row opens directly without writing either decision',()=>{
+ const nodes={},controls=[];
+ function element(tag,text){const n={tagName:tag,textContent:text,value:'',children:[],open:false,setAttribute(){},append(...xs){this.children.push(...xs)},replaceChildren(...xs){this.children=xs},showModal(){this.open=true}};controls.push(n);return n}
+ const first={row:19,identifier:'ID',description:'Same line',inspection_type:'OSI',candidates:[],changes:{}};
+ const second={...first,row:84,changes:{}};
+ const ctx=vm.createContext({assets:[],reconRows:[first,second],reconDraftDirty:false,el:element,$:s=>nodes[s]??=element('div'),reconConflictReasons:()=>[],reconComparison:()=>({status:'incomplete',details:[]}),reconMasterPreview:()=>({changes:{}}),reconServiceComparison:()=>({status:'unavailable',sources:[],master:''}),reconRemarkComparison:()=>({status:'unavailable',incoming:[],master:[]}),active:()=>true,searchReconAssets:()=>[],assetDisplayName:a=>a.name});
+ for(const name of ['reconRelatedRows','reconCompletionBlock','reconFieldCue','reconSourceValue','reconSavedValue','reconProvenance','openRecon'])vm.runInContext(fn(name),ctx);
+ ctx.openRecon(first);
+ controls.find(n=>n.textContent==='Review related worksheet row 84').onclick();
+ const review=nodes['#recon-detail'];const all=n=>[n,...n.children.flatMap(all)];
+ assert.ok(all(review).some(n=>n.textContent==='Review related worksheet row 19'));
+ assert.equal(first.confirmed,undefined);assert.equal(second.confirmed,undefined);
 });
 test('conflict explanation identifies the other row and updates for the proposed asset',()=>{
  const a={completion_status:'done',row:20,identifier:'VEGE-NA-001',description:'Receiver',inspection_type:'Internal',chosen:'1',confirmed:true,candidates:[]};
  const b={row:34,identifier:'VEGE-NA-001',description:'Air receiver',inspection_type:'Internal',chosen:'1',confirmed:false,candidates:[],planned_month:'2025-12'};
- const ctx=vm.createContext({reconRows:[a,b],assets:[{id:'1',family:'Vessel'},{id:'2',family:'Vessel'}]});vm.runInContext(fn('reconConflictReasons'),ctx);
+ const ctx=vm.createContext({reconRows:[a,b],assets:[{id:'1',family:'Vessel'},{id:'2',family:'Vessel'}]});for(const name of ['reconRelatedRows','reconCompletionBlock','reconConflictReasons'])vm.runInContext(fn(name),ctx);
  assert.match(ctx.reconConflictReasons(a,'1','Internal').join(' '),/row 34/i);
  assert.match(ctx.reconConflictReasons(a,'1','Internal').join(' '),/2025-12/);
  assert.equal(ctx.reconConflictReasons(a,'2','Internal').length,0);
@@ -205,11 +296,17 @@ test('master preview highlights incoming differences without altering row decisi
 test('batch toolbar counts visible eligibility separately from all prepared rows',()=>{
  const nodes={'#recon-status':{value:''},'#recon-prepare-batch':{},'#recon-review':{},'#recon-batch-status':{}};
  const ctx=vm.createContext({reconRows:[{},{}],$:id=>nodes[id],reconVisible:()=>[{confirmed:false},{confirmed:true,changes:{remark:'kept'}}],reconBatchProposal:()=>({status:'update_available'}),selectedReconUpdates:()=>[{},{}]});
- vm.runInContext(fn('updateReconBatchActions'),ctx);ctx.updateReconBatchActions();
+ for(const name of ['reconDateInputNotice','updateReconBatchActions'])vm.runInContext(fn(name),ctx);ctx.updateReconBatchActions();
  assert.equal(nodes['#recon-prepare-batch'].disabled,false);assert.equal(nodes['#recon-review'].disabled,false);assert.match(nodes['#recon-batch-status'].textContent,/1 eligible.*2 prepared/);
  nodes['#recon-status'].value='missing';ctx.updateReconBatchActions();assert.equal(nodes['#recon-prepare-batch'].disabled,true);
 });
 
+test('historical-only plans explain why planned dates cannot advance the batch',()=>{
+ const ctx=vm.createContext({});vm.runInContext(fn('reconDateInputNotice'),ctx);
+ assert.match(ctx.reconDateInputNotice([{last_date_role:'historical',planned_month:'2026-05'}]),/no actual completion dates/);
+ assert.equal(ctx.reconDateInputNotice([{last_date_role:'actual',last_month:'2026-05'}]),'');
+ assert.equal(ctx.reconDateInputNotice([{last_date_role:'historical',next_original:'2026-05'}]),'');
+});
 test('master preview includes service and both remarks even when only a date was selected',()=>{
  const asset={service_status_original:'In service',inspections:[{inspection_type:'OSI',last_inspection_month:'2020-01'}],notes:[{note_text:'Existing remark'}]};
  const row={last_month:'2026-09',service_status:'Out of service',remarks:'New scope remark',final_remarks:'New final remark',changes:{last_inspection_month:'2026-09'}};

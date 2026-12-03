@@ -50,6 +50,44 @@ class LegacyImportTests(unittest.TestCase):
         with closing(sqlite3.connect(self.store.db_path)) as conn, conn:
             self.assertEqual(conn.execute('SELECT COUNT(*) FROM assets').fetchone()[0], 0)
 
+    def test_first_import_audit_shows_source_details_and_non_schedule_text_without_writing_assets(self):
+        from inspection_app.imports import resume_import
+        from inspection_app.validation import validate_record
+        flowlines(self.path, records=[
+            ['AG-101', 'Yes', 'Oil', None, None, None, None, None, datetime(2024, 1, 12), 'GRE'],
+            ['AG-102', 'Yes', 'Oil', None, None, None, None, None, None, 'next sd'],
+            [None, 'Tank needs to be added to the plan'],
+        ])
+        preview = preview_import(self.store, self.path)
+        audit = preview['first_import_audit']
+        self.assertEqual(audit['asset_tab_count'], 1)
+        self.assertEqual(audit['reference_tabs'], [{'sheet':'Coolers','rows':1}])
+        self.assertEqual([(x['sheet'],x['row'],x['priority']) for x in audit['coverage_rows']], [('FLs',6,0)])
+        self.assertEqual(audit['coverage_rows'][0]['cells'][0]['cell'], 'B6')
+        self.assertEqual(audit['assets_with_blockers'], 0)
+        self.assertEqual(audit['blocking_findings'], {})
+        self.assertEqual(audit['schedule_flags'][0]['cell'], 'J4')
+        self.assertEqual(audit['schedule_flags'][0]['value'], 'GRE')
+        with closing(sqlite3.connect(self.store.db_path)) as conn:
+            self.assertEqual(conn.execute('SELECT COUNT(*) FROM assets').fetchone()[0], 0)
+        preview = resume_import(self.store,preview['token'])
+        self.assertEqual(preview['first_import_audit'], audit)
+        with self.assertRaisesRegex(ValueError,'coverage'):
+            apply_import(self.store,preview['token'])
+        apply_import(self.store,preview['token'],acknowledge_coverage=True)
+        bad = self.store.get_asset('A09-0004')
+        self.assertEqual(bad['inspections'][0]['next_original'], 'GRE')
+        self.assertFalse(validate_record(bad))
+        self.assertFalse(validate_record(self.store.get_asset('A09-0005')))
+        exported = Path(self.tmp.name)/'round-trip.xlsx'
+        export_workbook(self.store,exported)
+        other = Store(Path(self.tmp.name)/'restored.db')
+        imported = preview_import(other,exported)
+        apply_import(other,imported['token'])
+        again = other.get_asset('A09-0004')
+        self.assertEqual(again['inspections'][0]['next_original'],'GRE')
+        self.assertFalse(validate_record(again))
+
     def test_selected_tab_import_preserves_dates_notes_and_excludes_reference(self):
         preview = preview_import(self.store, self.path, selected_sheets=['FLs'])
         self.assertEqual(preview['counts']['Assets'], 1)

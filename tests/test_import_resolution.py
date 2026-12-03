@@ -38,6 +38,13 @@ class ImportResolutionTests(unittest.TestCase):
         self.assertEqual(len(preview['conflicts']), 2)
         self.assertEqual({row['source_row'] for row in preview['conflicts']}, {4, 5})
         self.assertEqual(len({row['row_key'] for row in preview['conflicts']}), 2)
+        self.assertEqual({row['duplicate_group'] for row in preview['conflicts']},
+                         {min(row['row_key'] for row in preview['conflicts'])})
+        group = preview['conflicts'][0]['duplicate_group']
+        evidence = preview['first_import_audit']['duplicate_evidence'][group]
+        self.assertGreaterEqual(evidence['count'], 2)
+        self.assertTrue(any(field['label']=='Next Insp' and
+                            [v['cell'] for v in field['values']]==['J4','J5'] for field in evidence['fields']))
         self.assertEqual(preview['conflicts'][0]['asset']['service_status_original'], 'Yes')
         self.assertEqual(preview['conflicts'][1]['inspections'][0]['next_inspection_month'], '2031-02')
         self.assertEqual(preview['conflicts'][0]['notes'][0]['note_text'], 'First report')

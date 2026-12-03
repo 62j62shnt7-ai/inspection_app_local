@@ -4,6 +4,12 @@ Open **Data & backups → Export to Excel**. All generation runs locally using b
 
 The full editable export runs in the background and shows its current stage and progress while it builds. The database lock is held only while it reads a consistent snapshot, so the rest of the app remains available during workbook generation.
 
+## First import of the original master workbook
+
+Preview the original Master Inspection Plan on an empty master. Only recognized asset tabs are selected by default; reference-only and unsupported tabs start unchecked. **First import: check your starting database** separates unresolved identity decisions from source coverage and existing quality findings. Compare source cells that differ in paired conflicts, then choose an action for each row. Matching source values do not prove that two rows are one asset. Check the exact worksheet rows not classified as assets, and confirm that tabs marked reference only are outside the import's asset scope. The preview also points out source text in next-inspection cells worth checking, without changing the imported values, eligibility or scheduling rules.
+
+Unvalidated identity choices are saved in this browser for the same workbook and selected tabs. Use **Resume staged import** to return to them, then **Update preview** to revalidate before applying.
+
 ## Full editable database
 
 Select **Full Database Workbook**, then **Export Editable Database**. This complete mode includes archived assets, supported metadata, original source cell evidence, and business history. Keep an independent native recovery ZIP as well.

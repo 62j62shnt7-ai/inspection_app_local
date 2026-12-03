@@ -15,6 +15,7 @@ from .backups import create_backup
 from .store import serialized
 from .legacy import inspect_workbook, read_legacy
 from .import_identity import DECISION_SHEET, identities, match_legacy, validate_decisions
+from .import_preflight import first_import_preflight
 
 TABLES = ('Assets', 'Inspection Plan', 'Technical Details', 'Notes & Actions', 'Review Items', 'Source Cells', 'Field Map')
 
@@ -168,6 +169,8 @@ def _stage_preview(store, data, metadata, errors, digest, raw_data=None, resolut
             pairs.append((label,before,after))
         changes = [{'field': label, 'current': str(old or ''), 'incoming': str(new or ''),'previous_source':str(baseline_values[label] or '') if baseline and label in baseline_values else None} for label, old, new in pairs if (old or '') != (new or '')]
         comparison.append({'id': asset_id, 'name': name, 'status': 'changed' if changes else 'matching', 'changes': changes})
+    if not old_ids and metadata.get('format')=='legacy':
+        metadata['first_import_audit'] = first_import_preflight(data, metadata, raw_data)
     token = secrets.token_urlsafe(24)
     if not hasattr(store, '_previews'): store._previews = {}
     # One preview is actionable at a time; tab changes/re-previews cannot revive

@@ -11,6 +11,24 @@ from inspection_app.server import create_server
 from inspection_app.store import Store
 
 class HttpInProcessTests(unittest.TestCase):
+    def test_sheet_discovery_marks_empty_master_for_first_import_defaults(self):
+        import re
+        from test_legacy_import import flowlines
+        _, page = self.request('GET', '/')
+        token = re.search(rb'name="app-token" content="([^"]+)"',page).group(1).decode()
+        headers = {'X-App-Token':token,'Content-Type':'application/octet-stream'}
+        original = Path(self.store.db_path).parent / 'original.xlsx'
+        flowlines(original)
+        status, body = self.request('POST', '/api/import/inspect', original.read_bytes(), headers)
+        self.assertEqual(status,200)
+        info=json.loads(body)
+        self.assertTrue(info['empty_master'])
+        self.assertEqual({s['name']:s['role'] for s in info['sheets']},{'FLs':'assets','Coolers':'reference'})
+        self.store.save_asset(None, {'name':'Existing asset','family':'Flowline'}, None)
+        status, body = self.request('POST', '/api/import/inspect', original.read_bytes(), headers)
+        self.assertEqual(status,200)
+        self.assertFalse(json.loads(body)['empty_master'])
+
     def test_cleanup_reset_rejects_old_browser_and_old_preview(self):
         import re
         self.store.save_asset(None, {'name':'Reset sample','family':'Flowline'}, None)

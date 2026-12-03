@@ -254,6 +254,8 @@ def create_server(store, port=0):
                         invalidate_batches(store)
                         if path.endswith('/inspect'):
                             result = inspect_workbook(temp_path)
+                            with closing(sqlite3.connect(store.db_path)) as conn:
+                                result['empty_master'] = conn.execute('SELECT 1 FROM assets LIMIT 1').fetchone() is None
                         else:
                             selection = self.headers.get('X-Import-Sheets')
                             selected = json.loads(selection) if selection is not None else None

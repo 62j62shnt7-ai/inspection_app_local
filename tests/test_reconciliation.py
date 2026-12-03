@@ -25,6 +25,87 @@ class ReconciliationTests(unittest.TestCase):
             self.assertEqual(len(result['rows'][1]['candidates']), 2)
             self.assertTrue(result['rows'][1]['ambiguous'])
 
+    def test_index_keeps_identifier_precedence_and_all_exact_name_ties(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(Path(directory) / 'db.sqlite')
+            a = store.save_asset(None, {'name': 'Compressor Outlet Alpha', 'family': 'Piping',
+                                        'asset_number_original': 'F-42', 'tag_original': 'F 42'}, None)
+            b = store.save_asset(None, {'name': 'Compressor Outlet Alpha', 'family': 'Piping',
+                                        'pack_original': 'F42'}, None)
+            store.save_asset(None, {'name': 'Compressor Outlet Beta', 'family': 'Piping'}, None)
+            book = Workbook()
+            sheet = book.active
+            sheet.append(['Asset Number', 'Description', 'Inspection Type', 'Last Inspection Date'])
+            for key in ['F42', 'not-found', 'different-key']:
+                sheet.append([key, 'Compressor Outlet Alpha', 'OSI', '2026-04'])
+            path = Path(directory) / 'plan.xlsx'
+            book.save(path)
+            rows = reconcile_workbook(store, path)['rows']
+            self.assertEqual({x['id']: x['evidence'] for x in rows[0]['candidates']},
+                             {a['id']: 'Exact asset number', b['id']: 'Exact package'})
+            self.assertTrue(all(row['ambiguous'] for row in rows))
+            self.assertEqual(rows[1]['candidates'], rows[2]['candidates'])
+            self.assertEqual([x['id'] for x in rows[1]['candidates']], sorted([a['id'], b['id']]))
+            self.assertTrue(all(x['evidence'] == 'Exact description' for x in rows[1]['candidates']))
+
+    def test_flowline_code_suggestions_keep_sizes_and_services_for_manual_review(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(Path(directory) / 'db.sqlite')
+            gas = store.save_asset(None, {'name': 'HAWK-03', 'family': 'Flowline'}, None)
+            oil = store.save_asset(None, {'name': 'HAWK-3', 'family': 'Flowline'}, None)
+            store.save_asset(None, {'name': 'HAWK-03', 'family': 'Tank'}, None)
+            wsw = store.save_asset(None, {'name': 'MEGHAR-12 WSW', 'family': 'Flowline'}, None)
+            book = Workbook()
+            sheet = book.active
+            sheet.append(['Asset Number', 'Description', 'Inspection Type', 'Last Inspection Date'])
+            for name in ['HAWK-03', 'MEGHAR-12 (6" FLOW LINE)', 'MEGHAR-12 (4" FLOW LINE)', 'AG-99 TO HAWK#3 HEADER']:
+                sheet.append(['', name, 'UT + VT', '2026-04'])
+            path = Path(directory) / 'plan.xlsx'
+            book.save(path)
+            rows = reconcile_workbook(store, path)['rows']
+            self.assertEqual({x['id'] for x in rows[0]['candidates']}, {gas['id'], oil['id']})
+            self.assertTrue(rows[0]['ambiguous'])
+            for row in rows[1:3]:
+                self.assertEqual([x['id'] for x in row['candidates']], [wsw['id']])
+                self.assertTrue(row['candidates'][0]['evidence'].startswith('Review well-code match'))
+                self.assertIsNone(row['inspection_type'])
+            self.assertFalse(any(x['evidence'].startswith('Review well-code') for x in rows[3]['candidates']))
+
+    def test_trunk_header_letter_ranks_a_review_candidate_ahead_of_wrong_letter(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(Path(directory) / 'db.sqlite')
+            right = store.save_asset(None, {'name': 'Trunk line from header C at SAG MFD to ARD MFD', 'family': 'Trunkline'}, None)
+            wrong = store.save_asset(None, {'name': 'Trunk line from SAG-MFD to ARD MFD - Header B', 'family': 'Trunkline'}, None)
+            book = Workbook()
+            sheet = book.active
+            sheet.append(['Asset Number', 'Description', 'Inspection Type', 'Last Inspection Date'])
+            sheet.append(['', '6-inch Trunk line from SAG-MFD to ARD MFD - Header C', 'OSI', '2026-04'])
+            path = Path(directory) / 'plan.xlsx'
+            book.save(path)
+            row = reconcile_workbook(store, path)['rows'][0]
+            self.assertEqual([x['id'] for x in row['candidates']], [right['id'], wrong['id']])
+            self.assertIn('letter differs', row['candidates'][1]['evidence'])
+            self.assertTrue(row['ambiguous'])
+
+    def test_fuzzy_review_uses_clear_size_and_ignores_compound_diameter(self):
+        from inspection_app.reconciliation import description_hints
+        self.assertEqual(description_hints('6-inch recycle oil line')[-1], '6.0')
+        self.assertEqual(description_hints('6 x 4" reducer')[-1], '')
+        self.assertEqual(description_hints('6" x 4" reducer')[-1], '')
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(Path(directory) / 'db.sqlite')
+            right = store.save_asset(None, {'name': "01=6'' recycle oil treatment line", 'family': 'Piping'}, None)
+            wrong = store.save_asset(None, {'name': "02=8'' recycle oil treatment line", 'family': 'Piping'}, None)
+            book = Workbook()
+            sheet = book.active
+            sheet.append(['Asset Number', 'Description', 'Inspection Type', 'Last Inspection Date'])
+            sheet.append(['', "02=6'' recycle oil treatment line - section", 'OSI', '2026-04'])
+            path = Path(directory) / 'plan.xlsx'
+            book.save(path)
+            row = reconcile_workbook(store, path)['rows'][0]
+            self.assertEqual([x['id'] for x in row['candidates']], [right['id'], wrong['id']])
+            self.assertIn('size differs', row['candidates'][1]['evidence'])
+
     def test_wrong_workbook_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
             book = Workbook(); path = Path(directory) / 'wrong.xlsx'; book.save(path)

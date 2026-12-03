@@ -1,4 +1,5 @@
 """Preview completed inspection batches and update existing master records."""
+from collections import defaultdict
 from contextlib import closing
 from datetime import date, datetime
 from difflib import SequenceMatcher
@@ -16,6 +17,53 @@ import openpyxl
 
 def normalized(value):
     return re.sub(r'[^a-z0-9]', '', str(value or '').lower())
+
+
+# Only complete, recognizable well codes qualify. A prose description with a well
+# mentioned in passing is not evidence that it refers to that well's flowline.
+_FLOWLINE_PREFIXES = r'SWAG|NEAG|PACIFIC|MEGHAR|HAWK|EBED|WD|AG'
+_FLOWLINE_ANNOTATION = re.compile(r"""\(\s*\d+(?:\.\d+)?\s*(?:"|''|IN(?:CH)?)?\s*FLOW\s*LINE\s*\)\s*$""", re.I)
+
+
+def flowline_code(value):
+    text = str(value or '').strip().upper()
+    text = _FLOWLINE_ANNOTATION.sub('', text).strip()
+    text = re.sub(r'^FLOW\s*LINE\s+', '', text)
+    service = 'WSW' if re.search(r'\s+WSW$', text) else ''
+    if service:
+        text = re.sub(r'\s+WSW$', '', text).strip()
+    match = re.fullmatch(rf'({_FLOWLINE_PREFIXES})[ #_-]*((?:[A-Z]?[ #_-]*)?\d[A-Z0-9 #_-]*)', text)
+    if not match:
+        return None
+    suffix = match.group(2)
+    tokens = re.findall(r'[A-Z]+|\d+', suffix)
+    if len(suffix) > 35 or any(part.isalpha() and (len(part) > 3 or part in ('TO', 'AND', 'FM')) for part in tokens):
+        return None
+    return (match.group(1), tuple((part.lstrip('0') or '0') if part.isdigit() else part for part in tokens), service)
+
+
+def trunk_code(value):
+    text = str(value or '')
+    return tuple(next(iter(re.findall(pattern, text, flags=re.I)), '').upper()
+                 for pattern in (r'\btrunk\s*line\s*[-:]?\s*([a-z])\b',
+                                 r'\bheader\s*[-:]?\s*([a-z])\b'))
+
+
+def description_hints(value):
+    text = str(value or '')
+    sizes = re.findall(r"""(?<![\w./])([1-9]\d?(?:\.\d+)?)\s*(?:"|''|[- ]\s*inch\b)""", text, flags=re.I)
+    # A reducer or multi-size item does not have one unambiguous diameter.
+    size = str(float(sizes[0])) if len(sizes) == 1 and not re.search(r'\d\s*[x×]\s*\d', text, re.I) else ''
+    return (*trunk_code(text), size)
+
+
+def fuzzy_evidence(known, score):
+    label = f'Similar description ({round(score * 100)}%)'
+    if not known:
+        return label
+    names = ('trunk line letter', 'header letter', 'line size')
+    return label + ' · ' + ', '.join(f'{names[index]} {"agrees" if agrees else "differs"}'
+                                    for index, agrees in known)
 
 
 from .months import parse_month as month
@@ -95,9 +143,35 @@ def reconcile_workbook(store, path):
             if not header:
                 raise ValueError('Workbook needs an asset ID, number, tag or package; an inspection type (OSI or Internal); and an actual/last inspection date, next due date or planned date.')
             with closing(sqlite3.connect(store.db_path)) as conn:
-                ids = [r[0] for r in conn.execute('SELECT id FROM assets')]
-            assets = [store.get_asset(i) for i in ids]
+                assets = [{'id': asset_id, 'name': name, 'family': family, **json.loads(details)}
+                          for asset_id, name, family, details in
+                          conn.execute('SELECT id,name,family,details FROM assets ORDER BY id')]
             assets = [a for a in assets if a.get('record_status') != 'Archived']
+            by_id = {a['id']: a for a in assets}
+            exact_by_key, exact_by_name, named = defaultdict(list), defaultdict(list), []
+            for asset in assets:
+                seen = set()
+                for field, label in [('id', 'Exact asset ID'), ('asset_number_original', 'Exact asset number'),
+                                     ('tag_original', 'Exact tag'), ('pack_original', 'Exact package')]:
+                    key = normalized(asset.get(field))
+                    if key and key not in seen:
+                        exact_by_key[key].append({'id': asset['id'], 'name': asset['name'], 'evidence': label})
+                        seen.add(key)
+                name = normalized(asset.get('name'))
+                if len(name) >= 8:
+                    exact_by_name[name].append(asset)
+                    named.append((name, asset))
+            flowline_index, name_hints = defaultdict(list), {}
+            for asset in assets:
+                if asset.get('source_sheet') == 'FLs' or normalized(asset.get('family')) == 'flowline':
+                    code = flowline_code(asset.get('name'))
+                    if code:
+                        prefix, suffix, service = code
+                        flowline_index[code].append(asset)
+                        if service:
+                            flowline_index[(prefix, suffix, '')].append(asset)
+                name_hints[asset['id']] = description_hints(asset.get('name'))
+            suggestions = {}
             result = []
             for row_number, cells in enumerate(rows, index + 1):
                 def value(key):
@@ -107,33 +181,54 @@ def reconcile_workbook(store, path):
                 if not ident and not desc: continue
                 key = normalized(ident)
                 if key in ('na', 'none', 'unknown', 'null'): key = ''
-                exact = []
-                for a in assets:
-                    for field, label in [('id','Exact asset ID'),('asset_number_original','Exact asset number'),('tag_original','Exact tag'),('pack_original','Exact package')]:
-                        if key and key == normalized(a.get(field)):
-                            exact.append({'id': a['id'], 'name': a['name'], 'evidence':label}); break
-                if exact:
-                    candidates = exact
-                else:
+                candidates = exact_by_key.get(key)
+                if not candidates:
+                    code = flowline_code(desc)
+                    # A well code is only a suggestion, even if there is one record.
+                    code_assets = flowline_index.get(code)
+                    if code_assets and not exact_by_name.get(normalized(desc)):
+                        candidates = [{'id': a['id'], 'name': a['name'],
+                                       'evidence': 'Review well-code match · verify line size and service'}
+                                      for a in code_assets]
+                if not candidates:
                     needle = normalized(desc)
-                    scored = []
-                    if len(needle) >= 8:
-                        for a in assets:
-                            name = normalized(a.get('name'))
-                            score = SequenceMatcher(None, needle, name).ratio() if len(name) >= 8 else 0
-                            if score >= .68: scored.append((score, a))
-                    exact_names = [a for score, a in scored if score == 1]
-                    candidates = ([{'id':a['id'],'name':a['name'],'evidence':'Exact description'} for a in exact_names] if exact_names else [{'id':a['id'],'name':a['name'],'evidence':f'Similar description ({round(score*100)}%)'} for score,a in sorted(scored,key=lambda pair:pair[0],reverse=True)[:5]])
+                    hints = description_hints(desc)
+                    cache_key = (needle, hints)
+                    if cache_key not in suggestions:
+                        exact_names = exact_by_name.get(needle)
+                        if exact_names:
+                            suggestions[cache_key] = [{'id': a['id'], 'name': a['name'], 'evidence': 'Exact description'}
+                                                   for a in exact_names]
+                        else:
+                            scored = []
+                            if len(needle) >= 8:
+                                for name, asset in named:
+                                    matcher = SequenceMatcher(None, needle, name)
+                                    # Both quick ratios are upper bounds on the full ratio.
+                                    if matcher.real_quick_ratio() < .68 or matcher.quick_ratio() < .68:
+                                        continue
+                                    score = matcher.ratio()
+                                    if score >= .68:
+                                        known = [(i, left == right) for i, (left, right) in
+                                                 enumerate(zip(hints, name_hints[asset['id']])) if left and right]
+                                        agrees = sum(same for _, same in known)
+                                        conflicts = len(known) - agrees
+                                        scored.append((score, agrees, conflicts, asset, known))
+                            suggestions[cache_key] = [{'id': a['id'], 'name': a['name'],
+                                                       'evidence': fuzzy_evidence(known, score)}
+                                                      for score, _, _, a, known in
+                                                      sorted(scored, key=lambda item: (-item[2], item[1], item[0]), reverse=True)[:5]]
+                    candidates = suggestions[cache_key]
                 kind = inspection_type(value('scope'))
                 kind_source = 'Workbook scope' if kind else None
                 if kind is None and not re.search(r'\b(?:osi|external|internal)\b', str(value('scope') or ''), re.I) and len(candidates) == 1 and candidates[0]['evidence'].startswith('Exact'):
-                    matched = next(a for a in assets if a['id'] == candidates[0]['id'])
+                    matched = by_id[candidates[0]['id']]
                     kinds = {i.get('inspection_type') for i in matched.get('inspections', []) if str(i.get('applicable')).lower() == 'yes' and i.get('inspection_type') in ('OSI', 'Internal')}
                     if len(kinds) == 1:
                         kind = kinds.pop()
                         kind_source = 'Only applicable inspection in matched master asset'
                 if len(candidates) == 1 and candidates[0]['evidence'].startswith('Exact'):
-                    matched = next(a for a in assets if a['id'] == candidates[0]['id'])
+                    matched = by_id[candidates[0]['id']]
                     if re.search(r'\b(?:pip(?:e|es|ing)|flow\s*lines?|trunk\s*lines?|fl|tl|gl)\b', str(matched.get('family', '')), re.I):
                         kind = 'OSI'
                         kind_source = 'OSI-only master asset family'

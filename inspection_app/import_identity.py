@@ -128,7 +128,9 @@ def match_legacy(store, data, resolutions=None):
         if target: suggested_targets[target].append(row)
     for group in duplicate_groups.values():
         if len(group) > 1:
+            group_key = min(entry['row_key'] for entry in group)
             for entry in group:
+                entry['duplicate_group'] = group_key
                 entry['reasons'].append('These incoming rows have indistinguishable asset identities: ' + ', '.join(str(r['asset']['source_row']) for r in group) + '.')
     for group in suggested_targets.values():
         if len(group) > 1:
@@ -211,7 +213,7 @@ def match_legacy(store, data, resolutions=None):
         asset = entry['asset']; source_id = entry['source_id']
         conflicts.append({'row_key': entry['row_key'], 'source_sheet': asset['source_sheet'], 'source_row': asset['source_row'],
                           'asset': snapshot(asset), 'inspections': children['Inspection Plan'][source_id], 'notes': children['Notes & Actions'][source_id],
-                          'reasons': list(dict.fromkeys(entry['reasons'])),
+                          'reasons': list(dict.fromkeys(entry['reasons'])), 'duplicate_group': entry.get('duplicate_group'),
                           'candidates': [snapshot(prior_by_id[i]) for i in sorted(entry['candidates'])],
                           'decision': {'action': entry['action'], 'asset_id': entry['target'] if entry['action'] == 'match' else None} if entry['action'] else None,
                           'resolved': decided, 'remembered': entry['remembered']})

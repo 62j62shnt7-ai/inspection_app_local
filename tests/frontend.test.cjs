@@ -57,13 +57,24 @@ test('view switching leaves nested content regions available inside the active v
 function importContext(){
  function node(tag='div',text=''){return {tagName:tag,textContent:text,children:[],hidden:false,disabled:false,value:'merge',checked:false,classList:{toggle(){}},append(...xs){this.children.push(...xs)},replaceChildren(...xs){this.children=xs},setAttribute(){}}}
  const nodes={};const ctx=vm.createContext({$:s=>nodes[s]??=node(),el:node,importInfo:{format:'legacy',sheets:[{name:'FLs',role:'assets'},{name:'Coolers',role:'reference'}]},importSelection:new Set(['FLs','Coolers']),previewToken:'old',importGeneration:0,importBusy:false,importReview:{partial:false,token:null,conflicts:[],decisions:new Map(),dirty:new Set()}});
- for(const name of ['invalidateImportPreview','updateImportSelection','renderImportSheets','importSelectionNames','importResponseIsCurrent'])vm.runInContext(getFunction(name),ctx);
+ for(const name of ['invalidateImportPreview','updateImportSelection','renderImportSheets','importSelectionNames','importResponseIsCurrent','rememberImportDraft','restoreImportDraft','clearImportDraft'])vm.runInContext(getFunction(name),ctx);
  return {ctx,nodes};
 }
 test('excluding a tab invalidates preview and prevents partial replace',()=>{
  const {ctx,nodes}=importContext();ctx.renderImportSheets();ctx.updateImportSelection('Coolers',false);
  assert.equal(ctx.previewToken,null);assert.equal(nodes['#apply'].hidden,true);assert.equal(nodes['#import-mode'].disabled,true);assert.equal(nodes['#import-mode'].value,'merge');
  assert.deepEqual(Array.from(ctx.importSelectionNames()),['FLs']);
+});
+test('draft import choices restore only against the same source scope and valid candidates',()=>{
+ const {ctx}=importContext();const saved=new Map();
+ ctx.localStorage={setItem:(k,v)=>saved.set(k,v),getItem:k=>saved.get(k),removeItem:k=>saved.delete(k)};
+ const choices=[{row_key:'repeat',action:'skip'},{row_key:'gone',action:'match',asset_id:'retired'}];
+ const old={draftKey:'sheet-and-epoch',decisions:new Map(choices.map(x=>[x.row_key,x])),dirty:new Set(choices.map(x=>x.row_key))};
+ assert.equal(ctx.rememberImportDraft(old),true);
+ const fresh={draftKey:'sheet-and-epoch',conflicts:[{row_key:'repeat',candidates:[]},{row_key:'gone',candidates:[{id:'other'}]}],decisions:new Map(),dirty:new Set()};
+ ctx.restoreImportDraft(fresh);assert.deepEqual([...fresh.dirty],['repeat']);assert.equal(fresh.partial,true);
+ fresh.draftKey='different-sheet';fresh.dirty.clear();ctx.restoreImportDraft(fresh);assert.equal(fresh.dirty.size,0);
+ ctx.clearImportDraft(old.draftKey);assert.equal(saved.size,0);
 });
 test('choosing a duplicate action hides import and retains the server review token',()=>{
  const {ctx,nodes}=importContext();ctx.importReview={token:'review-base',conflicts:[{row_key:'row-1'}],decisions:new Map(),dirty:new Set(),partial:false};
@@ -88,6 +99,38 @@ test('completed upload preview renders actionable duplicate controls after busy 
  ctx.renderImportPreview({token:'new',format:'legacy',partial:false,counts:{Assets:2,'Inspection Plan':2,'Review Items':0},additions:2,updates:0,retained:0,errors:['Needs decisions'],warnings:[],comparison:[],included_sheets:['FLs','Coolers'],excluded_sheets:[],sheet_summary:[],unresolved_count:1,conflicts:[{row_key:'row',source_sheet:'FLs',source_row:4,asset:{name:'AG-101'},inspections:[],notes:[],reasons:['Duplicate'],candidates:[],resolved:false}]});
  const all=node=>[node,...node.children.flatMap(all)];const decision=all(nodes['#import-result']).find(n=>n.tagName==='select');
  assert.ok(decision);assert.equal(decision.disabled,false);assert.equal(ctx.importBusy,false);assert.equal(nodes['#apply'].hidden,true);
+});
+test('shared identities render together without preselecting either decision',()=>{
+ const {ctx}=importContext();ctx.resolveImportPreview=()=>{};
+ for(const name of ['importEvidence','renderImportConflicts'])vm.runInContext(getFunction(name),ctx);
+ const common={source_sheet:'FLs',asset:{name:'Line'},inspections:[],notes:[],reasons:['Duplicate'],candidates:[],resolved:false};
+ const rows=[{...common,row_key:'a',source_row:4,duplicate_group:'a'},{...common,row_key:'other',source_row:10},{...common,row_key:'b',source_row:7,duplicate_group:'a'}];
+ const out=ctx.el('div');ctx.renderImportConflicts(out,{conflicts:rows,unresolved_count:3});
+ const all=node=>[node,...node.children.flatMap(all)];
+ const paired=all(out).filter(node=>node.tagName==='div'&&node.textContent===null&&node.children.length===2&&node.children.every(n=>n.tagName==='article'));
+ assert.equal(paired.length,1);
+ assert.deepEqual(paired[0].children.map(card=>card.children[0].textContent),['FLs · Excel row 4','FLs · Excel row 7']);
+ assert.deepEqual(all(out).filter(node=>node.tagName==='select').map(node=>node.value),['','','']);
+});
+test('an empty master preselects only recognized asset tabs in an original workbook',()=>{
+ const ctx=vm.createContext({});vm.runInContext(getFunction('defaultImportSelection'),ctx);
+ const sheets=[{name:'FLs',role:'assets'},{name:'OP Dead Legs',role:'reference'},{name:'Unrecognized',role:'unsupported'}];
+ assert.deepEqual([...ctx.defaultImportSelection({format:'legacy',sheets},true)],['FLs']);
+ assert.deepEqual([...ctx.defaultImportSelection({format:'legacy',sheets},false)],sheets.map(x=>x.name));
+ assert.deepEqual([...ctx.defaultImportSelection({format:'legacy',sheets:sheets.slice(1)},true)],[]);
+ assert.deepEqual([...ctx.defaultImportSelection({format:'cleaned',sheets:[{name:'Assets',role:'linked'}]},true)],['Assets']);
+});
+test('first import audit makes unclassified source evidence and schedule blockers visible',()=>{
+ const {ctx}=importContext();vm.runInContext(getFunction('renderFirstImportAudit'),ctx);
+ const out=ctx.el('div');ctx.renderFirstImportAudit(out,{unresolved_count:2,first_import_audit:{
+  asset_tab_count:1,assets_with_blockers:1,source_warnings:0,reference_tabs:[{sheet:'Coolers',rows:8}],
+  coverage_rows:[{sheet:'EPFs',row:67,priority:0,reason:'Source mentions adding equipment to the plan',cells:[{cell:'C67',value:'Two tanks',truncated:false}]}],
+  schedule_flags:[{sheet:'FLs',cell:'J4',asset_name:'AG-101',scope:'OSI',value:'GRE'}],
+ }});
+ const all=n=>[n,...n.children.flatMap(all)],strings=all(out).map(n=>n.textContent).filter(Boolean);
+ assert.ok(strings.includes('Go to identity decisions'));assert.ok(strings.includes('C67: Two tanks'));
+ assert.ok(strings.includes('Coolers: 8 populated rows retained as reference, no assets created.'));
+ assert.ok(strings.some(x=>x.includes('J4')&&x.includes('GRE')));
 });
 test('older running import server gives a restart instruction before rendering incompatible preview',()=>{
  const {ctx}=importContext();ctx.renderImportConflicts=()=>{};

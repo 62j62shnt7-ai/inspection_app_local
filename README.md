@@ -34,6 +34,8 @@ Only a separately bundled macOS distribution can use `Start Inspection App.comma
 
 ## Build a Windows test ZIP
 
+On a Mac, double-click **Build Windows ZIP.command** from the source checkout with Python 3.11 or later installed. It downloads and verifies the pinned Windows x64 runtime and spreadsheet dependencies on the first build, then reuses the verified cache. The ZIP and SHA-256 file go in a new folder under `dist/windows/`. No Mac runtime, workbooks, databases or backups go into the ZIP. From Terminal, pass `--offline` to require already-cached downloads.
+
 From the checkout, obtain the official `python-3.14.10-embed-amd64.zip` and the two pinned universal wheels listed in `tools/bootstrap_windows.ps1`. Put them in a downloads folder outside the repo. The packager verifies all three SHA-256 hashes. Example (one command; use new paths for each release):
 
 ```sh

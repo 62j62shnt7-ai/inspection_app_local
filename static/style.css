@@ -445,3 +445,12 @@ html,body{max-width:100%;overflow-x:clip}
 .import-conflict-card[data-pair-state=keep]{border:2px solid #568774}
 .import-conflict-card[data-pair-state=skip]{border-color:#687383}
 .import-conflict-card[data-pair-state=skip] .import-pair-badge{font-weight:700}
+
+/* High-contrast text on the nested register and dashboard surfaces. */
+:root[data-theme=light] .asset-name{color:var(--ink)}
+:root[data-theme=light] .queue-head p{color:#415869}
+:root:not([data-theme=light]) .asset-name{color:#f0f6fc}
+:root:not([data-theme=light]) .queue-head p{color:#b9cbd9}
+
+:root[data-theme=light] .queue-panel>p{color:#415869}
+:root:not([data-theme=light]) .queue-panel>p{color:#b9cbd9}

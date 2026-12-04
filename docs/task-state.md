@@ -9,7 +9,7 @@ The [seven-task fix plan](superpowers/plans/2026-11-02-app-review-fixes.md) has 
 ## Current owner decisions
 
 - The master register and inspection schedule are primary, maintained by one operator on one computer.
-- Snapshot eligibility uses owner-approved automatic quality criteria, **rules version 2** in [data-contract.md](data-contract.md). Manual verification is optional, distinct from Passed checks and retained as audit evidence.
+- Snapshot eligibility uses owner-approved automatic quality criteria, **rules version 3** in [data-contract.md](data-contract.md). Manual verification is optional, distinct from Passed checks and retained as audit evidence.
 - Missing location/identifiers do not themselves block inclusion. Applicable inspections need a valid next month or recorded scheduling condition; condition review-by is optional. Valid overdue work remains overdue without becoming a data-quality conflict.
 - Verified corrections win over conflicting imports; populated values are protected from incoming blanks. Incoming differences remain reviewable. Only changed fields lose verification.
 - Blocking issues exclude assets from snapshots while retaining register visibility. Manifests list exclusions, warnings and accepted exceptions.

@@ -22,7 +22,7 @@ class QualityCriteriaTests(unittest.TestCase):
                 self.assertEqual(validate_record(self.asset(last_original=raw)), [])
 
     def test_recorded_conditions_pass_without_review_by_month(self):
-        for condition in ('At next shutdown','Awaiting evaluation','OOS','Out of Scope','Insulated','Confirm serviceability'):
+        for condition in ('At next shutdown','Awaiting evaluation','OOS','Insulated','Confirm serviceability'):
             with self.subTest(condition=condition):
                 self.assertEqual(validate_record(self.asset(next_inspection_month=None,scheduling_condition=condition,next_original=condition)), [])
 
@@ -35,7 +35,7 @@ class QualityCriteriaTests(unittest.TestCase):
                 self.assertEqual(validate_record(asset, current_month='2026-11'), [])
 
     def test_blank_and_placeholder_schedule_conditions_are_flagged(self):
-        for condition in (None,'','   ','Undated','Dated','XX','Unknown','—'):
+        for condition in (None,'','   ','Undated','Dated','XX','Unknown','—','Out of Scope'):
             with self.subTest(condition=condition):
                 self.assertIn('missing-schedule',{i['rule_id'] for i in validate_record(self.asset(next_inspection_month=None,scheduling_condition=condition))})
 

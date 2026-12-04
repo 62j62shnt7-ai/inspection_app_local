@@ -15,7 +15,7 @@
 - Treat `data/`, backups, recovery packages and source workbooks as user data. Never alter or delete them for development or tests; use disposable data directories and retain independent backups before migrations or recovery changes.
 - Preserve permanent identities, source evidence, audit history, backups, and export/import compatibility. Preview and resolve ambiguous matches rather than guessing or silently overwriting populated or verified data.
 - Importing or editing is not verification. Keep field-level verification, blockers, snapshot exclusions and historical evidence intact. Do not infer engineering conclusions or claim regulatory or safety certification.
-- Snapshot eligibility uses the owner-approved automatic quality criteria in `docs/data-contract.md` (rules version 2). Passing checks is distinct from optional manual verification; do not reintroduce blanket verification, location, or condition review-by requirements. Preserve source evidence while deriving current review status from current rules.
+- Snapshot eligibility uses the owner-approved automatic quality criteria in `docs/data-contract.md` (rules version 3). Passing checks is distinct from optional manual verification; do not reintroduce blanket verification, location, or condition review-by requirements. Preserve source evidence while deriving current review status from current rules.
 - Maintain local-only operation and macOS/Windows compatibility. Native Windows and owner acceptance remain unverified unless tested; do not claim otherwise.
 
 ## Verification

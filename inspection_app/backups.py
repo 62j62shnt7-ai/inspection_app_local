@@ -13,6 +13,7 @@ import tempfile
 import zlib
 import hashlib
 from .store import serialized, initialize_version_clock
+from .backup_retention import routine_date, routine_filename
 
 _BACKUP_FILENAME=re.compile(r'inspection-(?:migration-)?\d{8}-\d{6}-[0-9a-f]{8}\.db(?:\.gz)?\Z')
 MAX_BACKUP_BYTES = 1024 * 1024 * 1024
@@ -54,10 +55,17 @@ def materialized_database(path):
         yield database
 
 @serialized
-def create_backup(store, compress=False):
+def create_backup(store, compress=False, *, routine_owner=None):
     folder = Path(store.db_path).parent / 'backups'
+    if folder.is_symlink():raise ValueError('Managed backup folder must not be a symbolic link')
     folder.mkdir(parents=True, exist_ok=True)
-    path = folder / ('inspection-' + datetime.now().strftime('%Y%m%d-%H%M%S') + '-' + secrets.token_hex(4) + ('.db.gz' if compress else '.db'))
+    stamp=datetime.now()
+    nonce=secrets.token_hex(4)
+    if routine_owner:
+        path=folder/routine_filename('local',routine_owner,stamp,nonce)
+        if not compress:path=path.with_suffix('')
+    else:
+        path=folder/f'inspection-{stamp:%Y%m%d-%H%M%S}-{nonce}{".db.gz" if compress else ".db"}'
     # Same-filesystem staging keeps interrupted writes out of the managed list.
     with tempfile.TemporaryDirectory(prefix='.backup-', dir=folder) as tmp:
         database = Path(tmp)/'snapshot.db'
@@ -140,6 +148,8 @@ def _validate_database(store, path):
                 try:value=decode(raw)
                 except (ValueError,TypeError) as exc:raise ValueError('Backup contains invalid metadata JSON in '+table) from exc
                 if not isinstance(value,shape):raise ValueError('Backup contains invalid metadata shape in '+table)
+        from .recovery import source_evidence
+        source_evidence(source)
         if 'correction_events' in tables:
             for revision,before,after in source.execute('SELECT revision,before_json,after_json FROM correction_events'):
                 if not isinstance(revision,int) or revision<1:raise ValueError('Backup contains invalid correction revision')
@@ -202,6 +212,9 @@ def _restore_database(store, path):
                 settings={'folder':local_settings['folder']} if local_settings.get('folder') else {}
                 if local_settings.get('data_epoch'):
                     settings['data_epoch']=local_settings['data_epoch']
+                # Preserve only this installation's own verified copy ledger.
+                for key in ('routine_owner','routine_copies','routine_warnings'):
+                    if key in local_settings: settings[key]=local_settings[key]
                 settings.update(local_success=False,independent_success=False,error='Restored database: run a backup and test the independent copy destination')
                 staged.execute('INSERT INTO backup_settings VALUES (1,?)',(json.dumps(settings),))
                 staged.execute("UPDATE import_batches SET state='cancelled' WHERE state='staged'")
@@ -211,17 +224,30 @@ def _restore_database(store, path):
         raise ValueError('Backup is invalid or could not be restored') from exc
     if hasattr(store, '_previews'):
         store._previews.clear()
-    with closing(sqlite3.connect(store.db_path)) as conn:
-        digests=[r[0] for r in conn.execute("SELECT digest FROM import_batches WHERE state='committed'")]
-    missing=[digest for digest in digests if not (Path(store.db_path).parent/'source-archives'/(digest+'.xlsx')).is_file()]
-    return {'safety_backup': str(safety),'warning':('Source archives are unavailable for '+str(len(missing))+' import batches. Restore a full recovery package to recover the evidence.') if missing else None}
+    from .recovery import source_archive_status
+    missing,deleted=source_archive_status(store)
+    warnings=[]
+    if missing:
+        warnings.append(f'{len(missing)} original source workbook(s) are missing or damaged. Restore a full recovery package that contains the originals to recover this evidence.')
+    if deleted:
+        warnings.append(f'Import history records {len(deleted)} original source workbook(s) as intentionally removed in this backup.')
+    return {'safety_backup': str(safety),'warning':' '.join(warnings) or None}
 
 
 def list_backups(store):
     folder = Path(store.db_path).parent / 'backups'
-    if not folder.is_dir(): return []
-    files = [p for p in folder.glob('inspection-*') if _BACKUP_FILENAME.fullmatch(p.name) and p.is_file() and not p.is_symlink()]
-    return [{'filename': p.name, 'modified': datetime.fromtimestamp(p.stat().st_mtime).isoformat(timespec='seconds'), 'size': p.stat().st_size} for p in sorted(files, key=lambda p: p.stat().st_mtime, reverse=True)]
+    if folder.is_symlink() or not folder.is_dir(): return []
+    files = []
+    for path in folder.glob('inspection-*'):
+        routine=bool(routine_date('local',path.name))
+        if not routine and not _BACKUP_FILENAME.fullmatch(path.name):continue
+        try:
+            if path.is_symlink() or not path.is_file():continue
+            info=path.stat()
+        except FileNotFoundError:
+            continue
+        files.append((path.name,info,routine))
+    return [{'filename': name, 'modified': datetime.fromtimestamp(info.st_mtime).isoformat(timespec='seconds'), 'size': info.st_size, 'routine':routine} for name,info,routine in sorted(files,key=lambda row:row[1].st_mtime_ns,reverse=True)]
 
 
 @serialized

@@ -44,6 +44,34 @@ class CleanupTests(unittest.TestCase):
         self.assertEqual(set(self.root.rglob('*')), files)
         self.assertTrue(self.store.get_asset(self.asset['id']))
 
+    def test_reset_removes_real_reconciled_output_but_not_user_copies(self):
+        from inspection_app.excel_io import export_full_workbook, preview_sync, apply_sync
+        exported=export_full_workbook(self.store,self.root/'owner-copy.xlsx')
+        preview=preview_sync(self.store,exported)
+        reconciled=Path(apply_sync(self.store,preview['token'])['workbook'])
+        nearby=reconciled.with_name('user-notes.xlsx');nearby.write_bytes(exported.read_bytes())
+        plan=cleanup.preview_cleanup(self.store,{'category':'reset'})
+        self.assertEqual(plan['counts']['reconciled_workbooks'],1)
+        self.assertIn(reconciled.name,[item['filename'] for item in plan['files']])
+        self.assertNotIn(nearby.name,[item['filename'] for item in plan['files']])
+        self.assertTrue(reconciled.is_file())
+        result=cleanup.apply_cleanup(self.store,plan['preview_id'],plan['confirmation'])
+        self.assertTrue(Path(result['recovery']).is_file())
+        self.assertFalse(reconciled.exists())
+        self.assertTrue(nearby.is_file())
+        self.assertTrue(exported.is_file())
+
+    def test_reconciled_output_rolls_back_if_database_change_fails(self):
+        folder=self.root/'excel-reconciled';folder.mkdir()
+        derived=folder/('reconciled-'+'a'*24+'.xlsx');derived.write_bytes(b'generated file')
+        plan=cleanup.preview_cleanup(self.store,{'category':'reset'})
+        with patch('inspection_app.cleanup._mutate',side_effect=sqlite3.DatabaseError('simulated database failure')):
+            with self.assertRaises(sqlite3.DatabaseError):
+                cleanup.apply_cleanup(self.store,plan['preview_id'],plan['confirmation'])
+        self.assertEqual(derived.read_bytes(),b'generated file')
+        self.assertTrue(self.archive.is_file())
+        self.assertTrue(self.store.get_asset(self.asset['id']))
+
     def test_dismiss_and_restore_coverage_retains_evidence(self):
         cleanup.set_coverage_dismissed(self.store, self.batch, True)
         self.assertTrue(list_import_history(self.store)[0]['dismissed'])
@@ -121,6 +149,17 @@ class CleanupTests(unittest.TestCase):
             conn.set_trace_callback(None)
             self.assertEqual(dict(conn.execute('SELECT issue_id,state FROM quality_issues')),{'collision':'superseded','other':'accepted_exception'})
             self.assertFalse(any('SELECT id,details FROM assets' in query for query in trace))
+
+    def test_reset_preserves_another_datasets_unreferenced_original(self):
+        import hashlib
+        other_bytes = b'Unrelated source retained after a full restore'
+        other = self.archive.with_name(hashlib.sha256(other_bytes).hexdigest()+'.xlsx')
+        other.write_bytes(other_bytes)
+        plan = cleanup.preview_cleanup(self.store, {'category':'reset'})
+        self.assertNotIn(other.name, {row['filename'] for row in plan['files']})
+        cleanup.apply_cleanup(self.store, plan['preview_id'], plan['confirmation'])
+        self.assertEqual(other.read_bytes(), other_bytes)
+        self.assertFalse(self.archive.exists())
 
     def test_reset_removes_working_data_and_keeps_all_backups(self):
         with closing(sqlite3.connect(self.store.db_path)) as conn, conn:

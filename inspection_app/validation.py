@@ -4,7 +4,7 @@ import json
 import re
 from .months import validate_month
 
-RULES_VERSION = '2'
+RULES_VERSION = '3'
 
 
 def fingerprint(value):
@@ -27,7 +27,7 @@ def source_review_fields(asset, inspection):
     return fields if parts and ' '.join(parts) == inspection.get('review_reason') else []
 
 
-_EMPTY_SCHEDULE = {'', 'undated', 'dated', 'unknown', 'xx', '-', '—', 'none', 'null', 'n/a', 'na'}
+_EMPTY_SCHEDULE = {'', 'undated', 'dated', 'unknown', 'xx', '-', '—', 'none', 'null', 'n/a', 'na', 'out of scope'}
 _IMPORT_DATE_REASONS = {
     'No unambiguous month; original value retained for review.',
     'Next inspection precedes last inspection; verify the original dates. No correction was inferred.',
@@ -35,7 +35,7 @@ _IMPORT_DATE_REASONS = {
 
 
 def scheduling_condition_present(value):
-    text = str(value or '').strip()
+    text = ' '.join(str(value or '').split())
     # Exclude imported empty markers and date-like text, not years within conditions.
     date_like = re.search(r'\d\s*[-/.]\s*\d', text) or re.fullmatch(r'\d+', text) or (
         re.search(r'\d', text) and re.search(
@@ -90,7 +90,10 @@ def validate_record(asset, current_month=None):
             try: validate_month(inspection.get(key))
             except ValueError: add('invalid-month', prefix+key, 'Use a valid month in YYYY-MM format')
         if inspection.get('applicable') not in ('Yes','No'):
-            add('required-applicability', prefix+'applicable', 'Explicitly choose Yes or No for inspection applicability')
+            if inspection.get('applicable') == 'Review':
+                add('scope-decision', prefix+'applicable', f"{inspection.get('inspection_type')}: confirm scope. Choose Yes and supply a schedule, or No if this inspection is not applicable. Check the original source cells.")
+            else:
+                add('required-applicability', prefix+'applicable', 'Explicitly choose Yes or No for inspection applicability')
         if inspection.get('applicable')!='Yes': continue
         for key in ('last_inspection_month','next_inspection_month'):
             if ambiguous_original(inspection,key):

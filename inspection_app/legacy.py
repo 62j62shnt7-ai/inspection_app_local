@@ -11,6 +11,7 @@ import warnings
 
 import openpyxl
 from openpyxl.utils import get_column_letter
+from openpyxl.reader.excel import ExcelReader
 
 
 LAYOUTS = json.loads(Path(__file__).with_name('legacy_layouts.json').read_text(encoding='utf-8'))
@@ -50,24 +51,31 @@ def role(name):
 
 
 def inspect_workbook(path):
+    # Tab selection only needs the workbook manifest. Reading every style and
+    # shared string before the tab names are shown makes large uploads wait
+    # twice for resources needed only by the actual extraction.
     with open(path, 'rb') as source:
-        book = openpyxl.load_workbook(source, read_only=True, data_only=True)
+        reader = ExcelReader(source, read_only=True, data_only=True, keep_links=False)
         try:
-            names = book.sheetnames
-            if 'Export System' in names:
-                raise ValueError('Use Preview Excel changes or Recover from Excel for a full editable database workbook.')
-            if 'Report Metadata' in names:
-                raise ValueError('Report-only Excel exports cannot be imported as database edits.')
-            clean = 'Assets' in names or 'Inspection Plan' in names
-            if not clean and not any(role(name) != 'unsupported' for name in names):
-                raise ValueError('Unrecognized workbook layout. Choose the original Master Inspection Plan or a cleaned export.')
-            return {'format': 'cleaned' if clean else 'legacy',
-                    'sheets': [{'name': name, 'role': 'linked' if clean else role(name)} for name in names]}
+            reader.read_manifest()
+            reader.read_workbook()
+            names = [sheet.name for sheet, relation in reader.parser.find_sheets()
+                     if relation.target in reader.valid_files]
         finally:
-            book.close()
+            reader.archive.close()
+    if 'Export System' in names:
+        raise ValueError('Use Preview Excel changes or Recover from Excel for a full editable database workbook.')
+    if 'Report Metadata' in names:
+        raise ValueError('Report-only Excel exports cannot be imported as database edits.')
+    clean = 'Assets' in names or 'Inspection Plan' in names
+    if not clean and not any(role(name) != 'unsupported' for name in names):
+        raise ValueError('Unrecognized workbook layout. Choose the original Master Inspection Plan or a cleaned export.')
+    return {'format': 'cleaned' if clean else 'legacy',
+            'sheets': [{'name': name, 'role': 'linked' if clean else role(name)} for name in names]}
 
 
 from .months import parse_month
+from .scope import source_out_of_scope
 
 def date_status(value, last=False):
     if parse_month(value): return 'Dated'
@@ -106,8 +114,8 @@ def is_asset(name, values):
     return bool(v('C')) and (isinstance(v('B'), (int, float)) or bool(re.fullmatch(r'(?:\d+[a-z]?(?:\.\d+)?|xx)', str(v('B') or '').strip(), re.I)))
 
 
-def read_legacy(path, selected_sheets=None):
-    info = inspect_workbook(path)
+def read_legacy(path, selected_sheets=None, *, workbook_info=None):
+    info = workbook_info if workbook_info is not None else inspect_workbook(path)
     names = [s['name'] for s in info['sheets']]
     selected = names if selected_sheets is None else selected_sheets
     if not isinstance(selected, list) or not selected or any(not isinstance(n, str) or n not in names for n in selected) or len(set(selected)) != len(selected):
@@ -119,18 +127,36 @@ def read_legacy(path, selected_sheets=None):
     summaries = []
     with ExitStack() as stack:
         formula_source = stack.enter_context(open(path, 'rb'))
-        cached_source = stack.enter_context(open(path, 'rb'))
         with warnings.catch_warnings():
             warnings.filterwarnings('ignore', message='wmf image format is not supported.*')
-            formulas = openpyxl.load_workbook(formula_source, data_only=False)
-        cached = openpyxl.load_workbook(cached_source, read_only=True, data_only=True)
+            formulas = openpyxl.load_workbook(formula_source, data_only=False, keep_links=False)
         stack.callback(formulas.close)
-        stack.callback(cached.close)
+        cached = None
         for name in selected:
             sheet = formulas[name]
             if sheet.max_row * sheet.max_column > 200000:
                 raise ValueError(f'{name}: worksheet is too large for this original layout.')
-            values_by_cell = {cell.coordinate: cell.value for row in cached[name] for cell in row if cell.value is not None}
+            # Plain cells already have identical values in formula mode. Open
+            # the cached reader only for selected sheets with actual formulas.
+            # Keep originals/comments from the regular reader in all cases.
+            values_by_cell, formula_addresses = {}, set()
+            for cells in sheet.iter_rows():
+                for cell in cells:
+                    if cell.value is None:
+                        continue
+                    if cell.data_type == 'f':
+                        formula_addresses.add(cell.coordinate)
+                    else:
+                        values_by_cell[cell.coordinate] = cell.value
+            if formula_addresses:
+                if cached is None:
+                    cached_source = stack.enter_context(open(path, 'rb'))
+                    cached = openpyxl.load_workbook(cached_source, read_only=True, data_only=True, keep_links=False)
+                    stack.callback(cached.close)
+                for cells in cached[name]:
+                    for cell in cells:
+                        if cell.value is not None and cell.coordinate in formula_addresses:
+                            values_by_cell[cell.coordinate] = cell.value
             fields = LAYOUTS.get(name, [])
             header = find_header(sheet, fields) if name in CONFIG else sheet.max_row
             start_assets, start_inspections = len(data['Assets']), len(data['Inspection Plan'])
@@ -179,6 +205,8 @@ def read_legacy(path, selected_sheets=None):
                         last_original = sheet[f'{last_col}{n}'].value
                         next_original = sheet[f'{next_col}{n}'].value
                         applicable = 'No' if normalized(last) in ('na', 'n/a', 'not applicable') and normalized(nxt) in ('na', 'n/a', 'not applicable') else 'Yes'
+                        if source_out_of_scope(last) or source_out_of_scope(nxt):
+                            applicable = 'Review'  # Workbook wording is not an owner exemption or a due obligation.
                         item = {'inspection_id': asset_id + '-' + kind.upper(), 'asset_id': asset_id, 'inspection_type': kind, 'applicable': applicable, 'last_inspection_month': parse_month(last), 'next_inspection_month': parse_month(nxt), 'last_inspection_status': date_status(last, True), 'scheduling_condition': date_status(nxt), 'last_original': original(last_original), 'next_original': original(next_original), 'next_category_original': values.get('R') if name == 'Vessels & TKs' and kind == 'OSI' else None, 'source_sheet': name, 'source_row': n, 'last_source_cell': f'{last_col}{n}', 'next_source_cell': f'{next_col}{n}'}
                         reasons = []
                         for label, val, raw in [('last inspection', last, last_original), ('next inspection', nxt, next_original)]:

@@ -5,6 +5,17 @@ from openpyxl import Workbook
 from inspection_app.reconciliation import reconcile_workbook
 from inspection_app.store import Store
 
+
+def completed_source(asset, actual, due=None, scope='OSI', **extras):
+    return {'sheet': 'Completed inspections', 'row': 2, 'scope': scope,
+            'identifier': asset['id'], 'identifier_kind': 'id', 'last_date_role': 'actual',
+            'last_original': actual, 'next_original': due,
+            'completion_evidence': [{'column': 'UT Progress', 'value': 'Done'}], **extras}
+
+
+def preview_source(row):
+    return {**row, 'sheet': row['source_sheet'], 'scope_shared_range': row['merged_source'].get('scope')}
+
 class ReconciliationTests(unittest.TestCase):
     def test_matching_ambiguity_and_month_precision(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -117,7 +128,7 @@ class ReconciliationTests(unittest.TestCase):
             store = Store(Path(directory) / 'db.sqlite')
             asset = store.save_asset(None, {'name':'Vessel','family':'Vessel','inspections':[{'inspection_type':'OSI','applicable':'Yes','last_inspection_month':'2020-01','next_inspection_month':'2027-01'}]}, None)
             update = {'asset_id':asset['id'],'version':asset['version'],'inspection_type':'OSI','fields':{'last_inspection_month':'2025-03','next_inspection_month':'2028-09','service_status_original':'Out of service','remark':'Reviewed scope'}}
-            update['source']={'completion_evidence':[{'column':'ut progress','value':'Done'}]}
+            update['source']=completed_source(asset, '2025-03', '2028-09')
             result = apply_reconciliation(store, [update])
             changed = store.get_asset(asset['id'])
             self.assertEqual(changed['inspections'][0]['next_inspection_month'], '2028-09')
@@ -137,7 +148,8 @@ class ReconciliationTests(unittest.TestCase):
             a = store.save_asset(None, {'name':'Vessel','family':'Vessel','inspections':[{'inspection_type':'OSI','applicable':'Yes'}]}, None)
             b = store.save_asset(None, {'name':'Line','family':'Flowline','inspections':[{'inspection_type':'OSI','applicable':'Yes'}]}, None)
             updates = [{'asset_id':a['id'],'version':a['version'],'inspection_type':'OSI','fields':{'next_inspection_month':'2026-01'}},{'asset_id':b['id'],'version':b['version'],'inspection_type':'Internal','fields':{'next_inspection_month':'2026-01'}}]
-            for update in updates:update['source']={'completion_evidence':[{'column':'ut progress','value':'Done'}]}
+            updates[0]['source']=completed_source(a, '2025-09', '2026-01')
+            updates[1]['source']=completed_source(b, '2025-09', '2026-01', scope='Internal')
             with self.assertRaises(ValueError): apply_reconciliation(store, updates)
             self.assertEqual(store.get_asset(a['id']), a)
 
@@ -181,7 +193,7 @@ class ReconciliationTests(unittest.TestCase):
                 self.assertEqual(row['next_month'],'2028-09')
                 self.assertEqual(row['planned_month'],'2026-06')
                 self.assertEqual(store.get_asset(asset['id']),asset)
-                updates.append({'asset_id':asset['id'],'version':asset['version'],'inspection_type':'OSI','fields':{'last_inspection_month':row['last_month'],'next_inspection_month':row['next_month']},'source':{'row':row['row'],'last_original':row['last_original'],'completion_evidence':[{'column':'ut progress','value':'Done'}]}})
+                updates.append({'asset_id':asset['id'],'version':asset['version'],'inspection_type':'OSI','fields':{'last_inspection_month':row['last_month'],'next_inspection_month':row['next_month']},'source':{**preview_source(row),'completion_evidence':[{'column':'ut progress','value':'Done'}]}})
             applied=apply_reconciliation(store,updates)
             self.assertEqual(applied['updated'],2)
             self.assertEqual(len(applied['versions']),2)
@@ -229,7 +241,7 @@ class ReconciliationTests(unittest.TestCase):
             path=root/'ut.xlsx';book.save(path)
             rows=reconcile_workbook(store,path)['rows']
             self.assertEqual([row['completion_status'] for row in rows],['done','not_done'])
-            updates=[{'asset_id':asset['id'],'version':asset['version'],'inspection_type':'OSI','fields':{'last_inspection_month':row['last_month']},'source':{'completion_evidence':row['completion_evidence']}} for asset,row in zip(assets,rows)]
+            updates=[{'asset_id':asset['id'],'version':asset['version'],'inspection_type':'OSI','fields':{'last_inspection_month':row['last_month']},'source':preview_source(row)} for asset,row in zip(assets,rows)]
             with self.assertRaisesRegex(ValueError,'marked done'):
                 apply_reconciliation(store,updates)
             for asset in assets:self.assertEqual(store.get_asset(asset['id']),asset)
@@ -266,7 +278,7 @@ class ReconciliationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             store=Store(Path(directory)/'db.sqlite')
             asset=store.save_asset(None,{'name':'Vessel','family':'Vessel','service_status_original':'In service','inspections':[{'inspection_type':'OSI','applicable':'Yes','last_inspection_month':'2020-01'}]},None)
-            update={'asset_id':asset['id'],'version':asset['version'],'inspection_type':'OSI','fields':{'last_inspection_month':'2026-09','next_inspection_month':'2028-09','service_status_original':'Out of service','remarks':['Scope detail','Final detail',' scope  detail ']},'source':{'completion_evidence':[{'column':'UT Progress','value':'Done'}]}}
+            update={'asset_id':asset['id'],'version':asset['version'],'inspection_type':'OSI','fields':{'last_inspection_month':'2026-09','next_inspection_month':'2028-09','service_status_original':'Out of service','remarks':['Scope detail','Final detail',' scope  detail ']},'source':completed_source(asset, '2026-09', '2028-09')}
             result=apply_reconciliation(store,[update]);self.assertEqual(result['updated'],1)
             current=store.get_asset(asset['id'])
             self.assertEqual(current['service_status_original'],'Out of service')
@@ -283,8 +295,8 @@ class ReconciliationTests(unittest.TestCase):
             store=Store(Path(directory)/'db.sqlite')
             assets=[store.save_asset(None,{'name':name,'family':'Vessel','inspections':[{'inspection_type':'OSI','applicable':'Yes','last_inspection_month':'2026-04','next_inspection_month':'2036-04'}]},None) for name in ('First','Second')]
             for key,value in [('last_inspection_month','2021-04'),('next_inspection_month','2035-04')]:
-                updates=[{'asset_id':assets[0]['id'],'version':assets[0]['version'],'inspection_type':'OSI','fields':{'remark':'Disposable rollback probe'}},{'asset_id':assets[1]['id'],'version':assets[1]['version'],'inspection_type':'OSI','fields':{key:value},'source':{'completion_evidence':[{'column':'UT Progress','value':'Done'}]}}]
-                with self.assertRaisesRegex(ValueError,'older than the master'):apply_reconciliation(store,updates)
+                updates=[{'asset_id':assets[0]['id'],'version':assets[0]['version'],'inspection_type':'OSI','fields':{'remark':'Disposable rollback probe'}},{'asset_id':assets[1]['id'],'version':assets[1]['version'],'inspection_type':'OSI','fields':{key:value},'source':completed_source(assets[1], value if key=='last_inspection_month' else '2026-04', value if key=='next_inspection_month' else None)}]
+                with self.assertRaisesRegex(ValueError,'older than the master|earlier than the master'):apply_reconciliation(store,updates)
                 for asset in assets:self.assertEqual(store.get_asset(asset['id']),asset)
 
     def test_whole_retained_paragraph_does_not_get_appended_again(self):
@@ -317,3 +329,155 @@ class ReconciliationTests(unittest.TestCase):
             path=root/'results.xlsx';book.save(path);book.close()
             rows=reconcile_workbook(store,path)['rows']
             self.assertTrue(all(row['inspection_type'] is None for row in rows))
+
+    def test_explicit_internal_is_not_replaced_with_osi_and_method_is_not_evidence(self):
+        from inspection_app.reconciliation import apply_reconciliation
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = Store(root/'db.sqlite')
+            asset = store.save_asset(None, {'name': 'Water pipeline', 'family': 'Piping',
+                                            'tag_original': 'WL-014', 'inspections': [{'inspection_type': 'OSI', 'applicable': 'Yes'}]}, None)
+            book = Workbook(); sheet = book.active
+            sheet.append(['Tag', 'Item', 'Inspection scope', 'Actual inspection date', 'Next due date', 'UT Progress'])
+            for scope in ['Internal', 'OSI / Internal', 'UT + VT', 'On-stream inspection']:
+                sheet.append(['WL-014', 'Water pipeline', scope, '2026-04', '2028-04', 'Done'])
+            path = root/'results.xlsx'; book.save(path); book.close()
+            rows = reconcile_workbook(store, path)['rows']
+            self.assertEqual([r['source_inspection_type'] for r in rows], ['Internal', None, None, 'OSI'])
+            self.assertEqual([r['inspection_type'] for r in rows], ['Internal', None, 'OSI', 'OSI'])
+            self.assertIn('not evidence', rows[0]['scope_issue'])
+            for row in rows[:3]:
+                with self.assertRaisesRegex(ValueError, 'explicitly identify'):
+                    apply_reconciliation(store, [{'asset_id': asset['id'], 'version': asset['version'],
+                        'inspection_type': 'OSI', 'fields': {'last_inspection_month': '2026-04'}, 'source':preview_source(row)}])
+            self.assertEqual(store.get_asset(asset['id']), asset)
+            row = rows[-1]
+            self.assertEqual(apply_reconciliation(store, [{'asset_id':asset['id'],'version':asset['version'],'inspection_type':'OSI',
+                'fields':{'last_inspection_month':'2026-04'}, 'source':preview_source(row)}])['updated'],1)
+
+    def test_identifier_conflicts_keep_alternative_matches_and_require_report_evidence(self):
+        from inspection_app.reconciliation import apply_reconciliation
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = Store(root/'db.sqlite')
+            first, second = [store.save_asset(None, {'name': name, 'family': 'Vessel', 'tag_original': tag,
+                          'inspections':[{'inspection_type':'OSI','applicable':'Yes'}]}, None)
+                          for tag, name in [('V-100','First audited vessel'), ('V-200','Second audited vessel')]]
+            book = Workbook(); sheet = book.active
+            sheet.append(['Tag', 'Asset name', 'Scope', 'Actual inspection date', 'Completion Status'])
+            for tag, name in [('V-999', first['name']), ('V-100', second['name']), ('V-100', first['name'])]:
+                sheet.append([tag, name, 'OSI', '2026-09', 'Done'])
+            path = root/'results.xlsx'; book.save(path); book.close()
+            unseen, contradiction, exact = reconcile_workbook(store, path)['rows']
+            self.assertEqual([r['auto_asset_id'] for r in [unseen, contradiction, exact]], [None, None, first['id']])
+            self.assertEqual({c['id'] for c in contradiction['candidates']}, {first['id'], second['id']})
+            self.assertIn('different master assets', contradiction['identity_issue'])
+            for row in [unseen, contradiction]:
+                update = {'asset_id':first['id'],'version':first['version'],'inspection_type':'OSI',
+                    'fields':{'last_inspection_month':'2026-09'},'source':preview_source(row)}
+                with self.assertRaisesRegex(ValueError, 'record the identity evidence'):
+                    apply_reconciliation(store, [update])
+                self.assertEqual(store.get_asset(first['id']), first)
+            update['source']['identity_review'] = 'Report IR-420 and drawing P-103 confirm the vessel at this location; description is a legacy label'
+            self.assertEqual(apply_reconciliation(store, [update])['updated'], 1)
+            self.assertEqual(store.get_asset(second['id']), second)
+
+    def test_earlier_due_requires_documented_reason_and_same_or_updated_actual(self):
+        import json, sqlite3
+        from inspection_app.reconciliation import apply_reconciliation
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(Path(directory)/'db.sqlite')
+            asset = store.save_asset(None, {'name':'Audit vessel','family':'Vessel','inspections':[
+                {'inspection_type':'OSI','applicable':'Yes','last_inspection_month':'2025-11','next_inspection_month':'2030-05'}]}, None)
+            update = {'asset_id':asset['id'],'version':asset['version'],'inspection_type':'OSI',
+                      'fields':{'last_inspection_month':'2026-01','next_inspection_month':'2027-01'},
+                      'source':completed_source(asset,'2026-01','2027-01')}
+            with self.assertRaisesRegex(ValueError, 'Record the engineering reason'):
+                apply_reconciliation(store,[update])
+            update['source']['earlier_due_reason']='Approved report IR-2026-441 shortens the interval due to local thinning'
+            actual = update['fields'].pop('last_inspection_month')
+            with self.assertRaisesRegex(ValueError, 'Apply the actual inspection month'):
+                apply_reconciliation(store,[update])
+            update['fields']['last_inspection_month'] = actual
+            update['source']['next_original'] = '2027-07'
+            with self.assertRaisesRegex(ValueError,'does not match an explicit next due'):
+                apply_reconciliation(store,[update])
+            update['source']['next_original'] = '2027-01'
+            result = apply_reconciliation(store,[update])
+            self.assertTrue(Path(result['backup']).is_file())
+            saved = store.get_asset(asset['id'])
+            self.assertEqual(saved['inspections'][0]['last_inspection_month'],'2026-01')
+            self.assertEqual(saved['inspections'][0]['next_inspection_month'],'2027-01')
+            with sqlite3.connect(store.db_path) as conn:
+                reason = json.loads(conn.execute("SELECT reason FROM correction_events WHERE origin='reconciliation'").fetchone()[0])
+            self.assertEqual(reason[0]['earlier_due_decision'], {'actual_month':'2026-01', 'previous_due':'2030-05',
+                'approved_due':'2027-01', 'inspection_type':'OSI','reason':update['source']['earlier_due_reason']})
+            update.update(version=saved['version'],fields={'next_inspection_month':'2026-12'})
+            update['source'].update(next_original='2026-12',last_original='2025-12')
+            with self.assertRaisesRegex(ValueError, 'older than the master'):
+                apply_reconciliation(store,[update])
+            update['source'].update(last_original='2026-01',last_date_role='historical')
+            with self.assertRaisesRegex(ValueError,'explicit actual'):
+                apply_reconciliation(store,[update])
+            self.assertEqual(store.get_asset(asset['id']),saved)
+
+    def test_read_native_percentage_and_only_real_vertical_merges(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory); store=Store(root/'db.sqlite')
+            book=Workbook(); sheet=book.active
+            sheet.append(['Category','Tag','Scope','Actual inspection date','Insp Scope & Rema   rks','UT\nProgress','Remarks','Extra'])
+            progress = [1, 1, 0.999, 'Done', None, '100%', 'Done']
+            for index, value in enumerate(progress, 2):
+                sheet.append(['Group A' if index == 2 else None, f'VES-{index}', 'OSI', '2026-06',
+                              'Inspect behind insulation' if index==2 else None, value, 'Final note' if index==2 else None, 'Retain source' if index==2 else None])
+            sheet['F2'].number_format='0.00%'
+            sheet['F4'].number_format='0%'
+            sheet['F8']='Done'
+            sheet.merge_cells('A2:A6'); sheet.merge_cells('E2:E3'); sheet.merge_cells('F5:F6')
+            path=root/'results.xlsx'; book.save(path); book.close()
+            preview=reconcile_workbook(store,path)
+            result=preview['rows']
+            self.assertEqual([r['completion_status'] for r in result], ['done','unknown','not_done','unknown','unknown','done','done'])
+            self.assertEqual(result[0]['completion_evidence'][0]['value'],'100%')
+            self.assertEqual(result[4]['completion_evidence'][0]['shared_range'],'F5:F6')
+            self.assertEqual([r['category'] for r in result], ['Group A']*5+['',''])
+            self.assertEqual([r['remarks'] for r in result[:3]],['Inspect behind insulation','Inspect behind insulation',''])
+            self.assertEqual(result[1]['merged_source']['remarks'],'E2:E3')
+            self.assertEqual(result[0]['final_remarks'],'Final note')
+            self.assertEqual(preview['columns']['remarks']['column'],'E')
+            self.assertEqual(preview['unmapped_columns'],[{'column':'H','header':'extra','populated':1}])
+
+    def test_legacy_out_of_scope_default_is_held_without_rewriting_master(self):
+        import sqlite3, json
+        from inspection_app.reconciliation import apply_reconciliation
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(Path(directory)/'db.sqlite')
+            inspection = {'inspection_type':'OSI','applicable':'Yes','source_sheet':'Vessels & TKs','source_row':252,
+                          'last_source_cell':'N252','next_source_cell':'O252','last_original':'Out of Scope','next_original':'Out of Scope'}
+            asset = store.save_asset(None, {'name':'Legacy held vessel','family':'Vessel','inspections':[inspection]}, None)
+            with sqlite3.connect(store.db_path) as conn:
+                raw = json.loads(conn.execute('SELECT details FROM assets WHERE id=?',(asset['id'],)).fetchone()[0])
+                raw['inspections'][0].pop('_owner_applicability',None)
+                conn.execute('UPDATE assets SET details=? WHERE id=?',(json.dumps(raw),asset['id']))
+                conn.execute('INSERT INTO source_baselines VALUES (?,?)',(asset['id'],json.dumps(raw)))
+                # A legacy import does not have an owner-manual scope decision.
+                conn.execute("UPDATE correction_events SET origin='import' WHERE asset_id=?",(asset['id'],))
+            update = {'asset_id':asset['id'],'version':asset['version'],'inspection_type':'OSI',
+                      'fields':{'last_inspection_month':'2026-01'},'source':completed_source(asset,'2026-01')}
+            with self.assertRaisesRegex(ValueError,'Resolve any held scope'):
+                apply_reconciliation(store,[update])
+            with sqlite3.connect(store.db_path) as conn:
+                self.assertEqual(json.loads(conn.execute('SELECT details FROM assets WHERE id=?',(asset['id'],)).fetchone()[0]),raw)
+
+    def test_different_workbook_rows_cannot_combine_actual_and_due_for_same_scope(self):
+        from inspection_app.reconciliation import apply_reconciliation
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(Path(directory)/'db.sqlite')
+            asset = store.save_asset(None, {'name':'Audit vessel','family':'Vessel','inspections':[
+                {'inspection_type':'OSI','applicable':'Yes','last_inspection_month':'2025-11','next_inspection_month':'2029-05'}]}, None)
+            base = {'asset_id':asset['id'],'version':asset['version'],'inspection_type':'OSI'}
+            first = {**base,'fields':{'last_inspection_month':'2026-01'},'source':completed_source(asset,'2026-01')}
+            second = {**base,'fields':{'next_inspection_month':'2031-01'},'source':completed_source(asset,'2026-01','2031-01',row=3)}
+            with self.assertRaisesRegex(ValueError,'More than one workbook row'):
+                apply_reconciliation(store,[first,second])
+            self.assertEqual(store.get_asset(asset['id']),asset)

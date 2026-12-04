@@ -439,7 +439,7 @@ class HttpInProcessTests(unittest.TestCase):
         asset = self.store.save_asset(None, {'name':'Vessel','family':'Vessel','inspections':[{'inspection_type':'OSI','applicable':'Yes'}]}, None)
         _, page = self.request('GET', '/')
         token = re.search(rb'name="app-token" content="([^"]+)"', page).group(1).decode()
-        payload = json.dumps({'updates':[{'asset_id':asset['id'],'version':asset['version'],'inspection_type':'OSI','fields':{'next_inspection_month':'2027-03'},'source':{'completion_evidence':[{'column':'ut progress','value':'Done'}]}}]}).encode()
+        payload = json.dumps({'updates':[{'asset_id':asset['id'],'version':asset['version'],'inspection_type':'OSI','fields':{'next_inspection_month':'2027-03'},'source':{'sheet':'Results','row':2,'identifier':asset['id'],'identifier_kind':'id','scope':'OSI','last_date_role':'actual','last_original':'2026-03','next_original':'2027-03','completion_evidence':[{'column':'ut progress','value':'Done'}]}}]}).encode()
         self.assertEqual(self.request('POST','/api/reconciliation/apply',payload)[0],403)
         headers = {'X-App-Token':token,'Content-Type':'application/json'}
         self.assertEqual(self.request('POST','/api/reconciliation/apply',payload,headers)[0],200)
@@ -528,7 +528,7 @@ class HttpInProcessTests(unittest.TestCase):
             asset=before[row['identifier']]
             self.assertEqual(row['candidates'][0]['id'],asset['id'])
             self.assertEqual(self.store.get_asset(asset['id']),asset,'Preview must be read-only')
-            updates.append({'asset_id':asset['id'],'version':asset['version'],'inspection_type':'OSI','fields':{'last_inspection_month':row['last_month'],'next_inspection_month':row['next_month']},'source':{'workbook':'ut-results.xlsx','sheet':'UT Results','row':row['row'],'last_original':row['last_original'],'completion_evidence':row['completion_evidence']}})
+            updates.append({'asset_id':asset['id'],'version':asset['version'],'inspection_type':'OSI','fields':{'last_inspection_month':row['last_month'],'next_inspection_month':row['next_month']},'source':{**row,'workbook':'ut-results.xlsx','sheet':'UT Results'}})
         # Even if a client submits Pending dates, the entire request is rejected.
         status,body=self.request('POST','/api/reconciliation/apply',json.dumps({'updates':updates}).encode(),headers)
         self.assertEqual(status,400,body)

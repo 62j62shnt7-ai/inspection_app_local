@@ -54,7 +54,8 @@ class Store:
                 raise KeyError(asset_id)
             result = dict(row)
             result.update(json.loads(result.pop('details')))
-            return result
+            from .scope import effective_scope
+            return effective_scope(conn, result)
 
     @serialized
     def save_asset(self, asset_id, payload, expected_version):
@@ -89,6 +90,10 @@ class Store:
                 from .validation import reconcile_import_reviews
                 self._validate_details(family, details)
                 reconcile_import_reviews({'id':asset_id,'name':name,'family':family,**details})
+                from .scope import effective_scope, record_manual_scope
+                if 'inspections' in payload:
+                    effective_before = effective_scope(conn, {'id':asset_id,'name':row['name'],'family':row['family'],**json.loads(row['details'])})
+                    record_manual_scope(effective_before.get('inspections', []), details.get('inspections', []))
                 changed = conn.execute('UPDATE assets SET name=?, family=?, details=?, version=? WHERE id=? AND version=?', (name, family, json.dumps(details), next_revision(conn), asset_id, expected_version)).rowcount
                 if changed != 1:
                     raise ValueError('Asset was changed by another edit')
@@ -114,8 +119,8 @@ class Store:
             if kind not in ('OSI', 'Internal') or kind in seen:
                 raise ValueError('Each inspection type may appear only once')
             seen.add(kind)
-            if inspection.get('applicable') not in ('Yes', 'No'):
-                raise ValueError('Inspection applicability must be Yes or No')
+            if inspection.get('applicable') not in ('Yes', 'No', 'Review'):
+                raise ValueError('Inspection applicability must be Yes, No, or Review')
             for key in ('last_inspection_month', 'next_inspection_month', 'condition_review_by'):
                 validate_month(inspection.get(key))
             if inspection.get('inspection_type') == 'Internal' and inspection.get('applicable') == 'Yes' and family.lower() in ('piping', 'flowline', 'trunkline', 'gas lift line'):
@@ -130,7 +135,7 @@ class Store:
             from .register import read_summaries
             for details in read_summaries(conn):
                 for i in details.get('inspections', []):
-                    if details.get('record_status') != 'Archived' and i.get('applicable') == 'Yes' and i.get('review_status') == 'Review':
+                    if details.get('record_status') != 'Archived' and (i.get('applicable') == 'Review' or i.get('applicable') == 'Yes' and i.get('review_status') == 'Review'):
                         totals['review'] += 1
                         continue
                     due = i.get('next_inspection_month')

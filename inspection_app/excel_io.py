@@ -769,7 +769,9 @@ def apply_sync(store,token,resolutions=None):
         p['applied_at']=datetime.now(timezone.utc).isoformat()
     backup=create_backup(store)
     # Prepare reconciliation output against a disposable candidate BEFORE touching the live DB.
-    folder=Path(store.db_path).parent/'excel-reconciled';folder.mkdir(exist_ok=True)
+    folder=Path(store.db_path).parent/'excel-reconciled'
+    if folder.is_symlink():raise ValueError('Reconciled workbook folder cannot be a symbolic link')
+    folder.mkdir(exist_ok=True)
     output=folder/('reconciled-'+secrets.token_hex(12)+'.xlsx')
     with tempfile.TemporaryDirectory() as directory:
         candidate=Path(directory)/'candidate.db'
@@ -877,6 +879,8 @@ def apply_recovery(store,token,confirmed=False):
         with closing(sqlite3.connect(store.db_path)) as live, closing(sqlite3.connect(candidate)) as c,c:
             from .cleanup import _settings
             settings=_settings(live);settings['data_epoch']=secrets.token_hex(16)
+            for key in ('day','local_at','local_path','independent_day','independent_at','independent_path','independent_retry_at','independent_folder_unavailable'):
+                settings.pop(key,None)
             settings.update(local_success=False,independent_success=False,error='Recovered from Excel; test your independent backup destination')
             c.execute('CREATE TABLE IF NOT EXISTS backup_settings (id INTEGER PRIMARY KEY CHECK(id=1),contents TEXT NOT NULL)')
             c.execute('INSERT OR REPLACE INTO backup_settings VALUES (1,?)',(json.dumps(settings),))

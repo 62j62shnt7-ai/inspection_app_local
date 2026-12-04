@@ -14,7 +14,8 @@ import time
 
 from .store import serialized
 from .mutations import next_revision, _append_event
-from .recovery import automatic_backup, export_master_package
+from .recovery import automatic_backup, export_master_package, source_archive_status, source_evidence
+from .backup_retention import routine_date
 
 WORKING_TABLES = ('assets', 'import_batches', 'master_snapshots', 'bulk_operations',
                   'asset_aliases', 'consolidation_previews', 'source_baselines',
@@ -23,9 +24,11 @@ HISTORY_TABLES = ('correction_events', 'bulk_operations', 'consolidation_preview
 LABELS = {'assets':'Assets', 'references':'Imported reference data', 'staged':'Staged imports',
           'imports':'Stored import evidence', 'sources':'Archived source workbooks',
           'snapshots':'Saved snapshots', 'verification':'Verification evidence',
-          'history':'Correction, bulk and issue history', 'recovery_packages':'Recovery ZIP copies'}
+          'history':'Correction, bulk and issue history', 'recovery_packages':'Recovery ZIP copies',
+          'reconciled_workbooks':'App-generated reconciled Excel workbooks'}
 _SOURCE = re.compile(r'[a-f0-9]{64}\.xlsx\Z')
 _PACKAGE = re.compile(r'inspection-recovery-\d{8}-\d{6}-[a-f0-9]{8}(?:-optimized)?\.zip\Z')
+_RECONCILED = re.compile(r'reconciled-[a-f0-9]{24}\.xlsx\Z')
 
 
 def _settings(conn):
@@ -55,6 +58,11 @@ def _file_item(path, identifier):
             'size':stat.st_size, 'mtime_ns':stat.st_mtime_ns}
 
 
+def _managed_package(name):
+    return bool(_PACKAGE.fullmatch(name) or routine_date('independent',name))
+
+
+
 @serialized
 def inventory(store):
     root = Path(store.db_path).resolve().parent
@@ -79,9 +87,14 @@ def inventory(store):
     folder = root/'source-archives'
     if folder.is_dir() and not folder.is_symlink():
         items['sources'] = [_file_item(p,p.stem) for p in sorted(folder.glob('*.xlsx')) if _SOURCE.fullmatch(p.name) and p.is_file() and not p.is_symlink()]
+    folder = root/'excel-reconciled'
+    if folder.is_dir() and not folder.is_symlink():
+        items['reconciled_workbooks'] = [_file_item(p,p.stem) for p in sorted(folder.glob('*.xlsx')) if _RECONCILED.fullmatch(p.name) and p.is_file() and not p.is_symlink()]
     for folder in _roots(store):
         if folder.is_dir() and not folder.is_symlink():
-            items['recovery_packages'].extend(_file_item(p,hashlib.sha256(str(p).encode()).hexdigest()) for p in sorted(folder.glob('*.zip')) if _PACKAGE.fullmatch(p.name) and p.is_file() and not p.is_symlink())
+            items['recovery_packages'].extend(
+                {**_file_item(p,hashlib.sha256(str(p).encode()).hexdigest()),'routine':bool(routine_date('independent',p.name))}
+                for p in sorted(folder.glob('*.zip')) if _managed_package(p.name) and p.is_file() and not p.is_symlink())
     return {'revision':revision,'items':items,'counts':{key:sum(x.get('count',1) for x in rows) for key,rows in items.items()}, 'labels':LABELS}
 
 
@@ -90,26 +103,7 @@ def _signature(value):
 
 
 def _source_gaps(store):
-    from .import_batches import _archive_hash
-    folder=Path(store.db_path).resolve().parent/'source-archives'
-    unavailable=set()
-    with closing(sqlite3.connect(store.db_path)) as conn:
-        for digest,raw in conn.execute("SELECT digest,contents FROM import_batches WHERE state IN ('committed','staged')"):
-            batch=payloads.loads(raw)
-            if batch.get('evidence_deleted') or batch.get('source_archive_deleted'):continue
-            path=folder/(digest+'.xlsx')
-            try:
-                stat=path.stat()
-                if path.is_symlink() or _archive_hash(str(path),stat.st_mtime_ns,stat.st_size)!=digest:unavailable.add(digest)
-            except OSError:unavailable.add(digest)
-    if folder.is_dir() and not folder.is_symlink():
-        for path in folder.glob('*.xlsx'):
-            if not _SOURCE.fullmatch(path.name):continue
-            try:
-                stat=path.stat()
-                if path.is_symlink() or _archive_hash(str(path),stat.st_mtime_ns,stat.st_size)!=path.stem:unavailable.add(path.stem)
-            except OSError:unavailable.add(path.stem)
-    return sorted(unavailable)
+    return sorted(source_archive_status(store,include_staged=True)[0])
 
 
 def _build_plan(store, request, state):
@@ -123,7 +117,13 @@ def _build_plan(store, request, state):
     if category!='reset' and (not ids or any(x not in known for x in ids)):
         raise ValueError('Select existing records from this category')
     selected = [known[x] for x in ids] if category!='reset' else []
-    files = state['items']['sources'][:] if category=='reset' else selected[:] if category in ('sources','recovery_packages') else []
+    referenced_archives = []
+    if category=='reset':
+        with closing(sqlite3.connect(store.db_path)) as conn:
+            required,_=source_evidence(conn)
+        referenced_archives = [row for row in state['items']['sources'] if row['id'] in required]
+    files = (referenced_archives+state['items']['reconciled_workbooks'] if category=='reset' else
+             selected[:] if category in ('sources','recovery_packages','reconciled_workbooks') else [])
     if category in ('imports','staged'):
         with closing(sqlite3.connect(store.db_path)) as conn:
             selected_set = set(ids)
@@ -139,14 +139,16 @@ def _build_plan(store, request, state):
     counts = state['counts'].copy() if category=='reset' else {category:sum(row.get('count',1) for row in selected)}
     if category=='reset':
         counts.pop('recovery_packages')
+        counts['sources'] = len(referenced_archives)
         with closing(sqlite3.connect(store.db_path)) as conn:
             for label,table in [('identity aliases','asset_aliases'),('source baselines','source_baselines'),('import links','import_batch_assets')]:
                 counts[label]=conn.execute('SELECT count(*) FROM '+table).fetchone()[0]
     return {'category':category,'ids':ids,'selected':selected,'files':files,'counts':counts,'dependent_assets':len(dependent),
             'unavailable_sources':_source_gaps(store) if category!='recovery_packages' else [],
             'confirmation':'RESET WORKING DATA' if category=='reset' else 'DELETE',
-            'notice':('Backups and recovery ZIPs are kept separately. Browser drafts will be cleared in this browser.' if category=='reset' else
-                      'Current assets are retained. Missing source files remain visible to quality checks; embedded copies can remain in assets, journals, snapshots and backups.' if category in ('imports','sources') else
+            'notice':('Backups and recovery ZIPs are kept separately. Unreferenced originals are retained separately. The safety ZIP includes source workbooks the current master references, not generated Excel copies. Save any listed generated Excel files you need before resetting. Browser drafts will be cleared in this browser.' if category=='reset' else
+                      'Current assets are retained. Missing source files remain visible to quality checks; embedded copies can remain in assets, journals, snapshots and backups. Unreferenced source workbooks are not copied into the safety ZIP.' if category in ('imports','sources') else
+                      'This removes only the selected app-generated Excel copies. Downloaded copies and the master are not touched. Generated copies are not included in the safety ZIP.' if category=='reconciled_workbooks' else
                       'This removes only the selected records. Copies in other history, archived workbooks and backups remain. Issue findings can reappear when checks run.')}
 
 
@@ -206,7 +208,8 @@ def _mutate(conn, plan, revision):
             if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",(table,)).fetchone():conn.execute('DELETE FROM '+table)
         settings = _settings(conn);settings['data_epoch'] = secrets.token_hex(16)
         settings.update(local_success=False,independent_success=False,error='Working data reset. Run Back up and test copy for the new dataset.')
-        for key in ('day','local_path','local_at','independent_at','independent_path'): settings.pop(key,None)
+        for key in ('day','local_path','local_at','independent_day','independent_at','independent_path','independent_retry_at','independent_folder_unavailable'):
+            settings.pop(key,None)
         conn.execute('CREATE TABLE IF NOT EXISTS backup_settings (id INTEGER PRIMARY KEY CHECK(id=1), contents TEXT NOT NULL)')
         conn.execute('INSERT OR REPLACE INTO backup_settings VALUES (1,?)',(json.dumps(settings),))
     elif category=='assets': _delete_assets(conn,ids,revision)
@@ -219,7 +222,8 @@ def _mutate(conn, plan, revision):
         removed = {str((Path(row['folder'])/row['filename']).resolve()) for row in plan['files']}
         if settings.get('independent_path') and str(Path(settings['independent_path']).resolve()) in removed:
             settings.update(independent_success=False,error='Selected recovery copy deleted. Run Back up and test copy to renew protection.')
-            for key in ('day','independent_at','independent_path'): settings.pop(key,None)
+            for key in ('day','independent_day','independent_at','independent_path','independent_retry_at','independent_folder_unavailable'):
+                settings.pop(key,None)
             conn.execute('UPDATE backup_settings SET contents=? WHERE id=1',(json.dumps(settings),))
     elif category in ('imports','staged'):
         for token in ids:
@@ -251,17 +255,27 @@ def _complete_journal(store, path):
     journal = json.loads(path.read_text(encoding='utf-8'))
     token = path.stem
     if not re.fullmatch(r'[a-f0-9]{32}',token): raise ValueError('Invalid cleanup journal')
-    source_root = Path(store.db_path).resolve().parent/'source-archives'
+    data_root = Path(store.db_path).resolve().parent
+    source_root = data_root/'source-archives'
+    reconciled_root = data_root/'excel-reconciled'
     roots = _roots(store)
     with closing(sqlite3.connect(store.db_path)) as conn:
         has_receipts = conn.execute("SELECT 1 FROM sqlite_master WHERE name='cleanup_receipts'").fetchone()
         committed = bool(has_receipts and conn.execute('SELECT 1 FROM cleanup_receipts WHERE token=?',(token,)).fetchone())
+    moves=[]
     for item in journal['moves']:
         source,staged = Path(item['source']),Path(item['staged'])
         valid_source = source.parent==source_root and _SOURCE.fullmatch(source.name)
-        valid_package = source.parent in roots and _PACKAGE.fullmatch(source.name)
-        if not (valid_source or valid_package) or staged!=source.parent/('.cleanup-'+token)/source.name or source.is_symlink() or staged.is_symlink():
+        valid_package = source.parent in roots and _managed_package(source.name)
+        valid_reconciled = source.parent==reconciled_root and _RECONCILED.fullmatch(source.name)
+        if (not (valid_source or valid_package or valid_reconciled)
+                or staged!=source.parent/('.cleanup-'+token)/source.name
+                or source.parent.is_symlink() or staged.parent.is_symlink()
+                or source.is_symlink() or staged.is_symlink()
+                or (staged.exists() and not staged.is_file())):
             raise ValueError('Unsafe cleanup journal path')
+        moves.append((source,staged))
+    for source,staged in moves:
         if staged.exists():
             if committed: staged.unlink()
             elif source.exists(): raise ValueError('Cleanup recovery cannot overwrite an existing file')
@@ -311,7 +325,11 @@ def apply_cleanup(store, preview_id, confirmation):
     for row in plan['files']:
         source = Path(row['folder'])/row['filename']
         if source.is_symlink() or not source.is_file() or source.parent.is_symlink(): raise ValueError('Deletion target is not a regular managed file')
+        stat=source.stat()
+        if (stat.st_size,stat.st_mtime_ns)!=(row['size'],row['mtime_ns']):
+            raise ValueError('Stored file changed. Preview deletion again.')
         staged = source.parent/('.cleanup-'+deletion_id)/source.name
+        if staged.parent.exists() or staged.parent.is_symlink():raise ValueError('Cleanup staging folder already exists')
         moves.append({'source':str(source),'staged':str(staged)})
     if moves:
         journal.parent.mkdir(exist_ok=True)
@@ -337,7 +355,7 @@ def apply_cleanup(store, preview_id, confirmation):
     except BaseException:
         if moves: _complete_journal(store,journal)
         raise
-    warning = ('Protection saved all available bytes. '+str(len(plan['unavailable_sources']))+' original source paths were missing or damaged; the manifest records source gaps and any content-based relocations.' if plan['unavailable_sources'] else None)
+    warning = (str(len(plan['unavailable_sources']))+' referenced source paths were missing or damaged; the recovery manifest records unavailable originals and any preserved damaged copies.' if plan['unavailable_sources'] else None)
     if moves:
         try: _complete_journal(store,journal)
         except OSError: warning = (warning+' ' if warning else '')+'Deletion committed; temporary quarantined files will be removed when the app restarts.'

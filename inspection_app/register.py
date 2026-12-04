@@ -12,6 +12,8 @@ from .validation import scheduling_condition_present
 def read_summaries(conn):
     rows=conn.execute("SELECT id,name,family,version,json_remove(details,'$.source_cells') FROM assets ORDER BY name COLLATE NOCASE")
     assets=[{**json.loads(raw),'id':a,'name':n,'family':f,'version':v} for a,n,f,v,raw in rows]
+    from .scope import effective_scope
+    for asset in assets: effective_scope(conn, asset)
     from .quality import issue_fingerprint,identity_findings,field_fingerprint
     from .validation import validate_record,fingerprint,source_review_fields,imported_date_item
     decisions={(asset_id,rule,field,fp):state for asset_id,rule,field,fp,state in conn.execute("SELECT asset_id,rule_id,field,fingerprint,state FROM quality_issues WHERE state IN ('resolved','accepted_exception')")}
@@ -46,6 +48,42 @@ def read_summaries(conn):
     return assets
 
 
+# Browser dashboard, reports and register need only identity and schedule fields.
+# Remarks are requested on opening reconciliation; detailed payloads stay in the editor.
+_BROWSER_ASSET = (
+    'id', 'version', 'name', 'family', 'record_status', 'tag_original',
+    'asset_number_original', 'oracle_description', 'source_sheet', 'source_row',
+    'source_group', 'location_from', 'unit_or_location_to', 'field', 'plant',
+    'pack_original', 'service_status_original', 'quality_status', 'asset_review_reasons',
+)
+_BROWSER_INSPECTION = (
+    'inspection_id', 'inspection_type', 'applicable', 'last_inspection_month',
+    'next_inspection_month', 'scheduling_condition', 'review_status', 'review_reason',
+    'last_original', 'next_original',
+)
+
+
+def browser_summary(asset):
+    result = {key: asset[key] for key in _BROWSER_ASSET if key in asset}
+    result['inspections'] = [
+        {key: item[key] for key in _BROWSER_INSPECTION if key in item}
+        for item in asset.get('inspections', [])
+    ]
+    result['review_items'] = [
+        {'review_status': 'Review'} for item in asset.get('review_items', [])
+        if item.get('review_status') == 'Review'
+    ][:1]
+    return result
+
+
+def read_browser_remarks(conn):
+    rows = conn.execute("SELECT id,json_extract(details,'$.notes') FROM assets WHERE json_array_length(details,'$.notes')>0")
+    return {asset_id: [
+        {key: note[key] for key in ('note_text', 'note_type') if key in note}
+        for note in json.loads(raw)
+    ] for asset_id, raw in rows}
+
+
 def matches_summary(asset,filters):
     status=filters.get('status','active');archived=asset.get('record_status')=='Archived'
     if status!='all' and (archived if status=='active' else not archived):return False
@@ -67,6 +105,7 @@ def matches_summary(asset,filters):
     validate_month(now);validate_month(end)
     if due_filter=='attention' and asset.get('asset_review_reasons'):return True
     for inspection in asset.get('inspections',[]):
+        if due_filter=='attention' and inspection.get('applicable')=='Review':return True
         if inspection.get('applicable')!='Yes':continue
         due=inspection.get('next_inspection_month')
         if due_filter=='attention' and (inspection.get('review_status')=='Review' or (not due and not scheduling_condition_present(inspection.get('scheduling_condition')))):return True
@@ -105,4 +144,7 @@ def query_register(store,filters):
         if group not in ('source_sheet','plant','field','pack_original','location_from'):raise ValueError('Invalid register grouping')
         rows.sort(key=lambda a:(not bool(str(a.get(group) or '').strip()),natural_key(str(a.get(group) or '').strip())))
     total=len(rows);pages=max(1,(total+size-1)//size);page=min(page,pages)
-    return {'rows':rows[(page-1)*size:page*size],'total':total,'page':page,'pages':pages,'revision':revision}
+    visible = rows[(page-1)*size:page*size]
+    if filters.get('compact') is True:
+        visible = [browser_summary(asset) for asset in visible]
+    return {'rows':visible,'total':total,'page':page,'pages':pages,'revision':revision}

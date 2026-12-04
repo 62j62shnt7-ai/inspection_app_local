@@ -25,6 +25,8 @@ def migrate_database(conn):
         issue_id TEXT PRIMARY KEY, asset_id TEXT NOT NULL, rule_id TEXT NOT NULL,
         field TEXT NOT NULL, severity TEXT NOT NULL, message TEXT NOT NULL,
         fingerprint TEXT NOT NULL, state TEXT NOT NULL, evidence TEXT, resolved_at TEXT)""")
+    # Only persisted decisions need peer invalidation: keep this index sparse.
+    conn.execute("CREATE INDEX IF NOT EXISTS quality_disposition_asset ON quality_issues(asset_id,rule_id) WHERE state IN ('resolved','accepted_exception')")
     if 'expected_fingerprint' not in {r[1] for r in conn.execute('PRAGMA table_info(quality_issues)')}:
         conn.execute('ALTER TABLE quality_issues ADD COLUMN expected_fingerprint TEXT')
     conn.execute("""CREATE TABLE IF NOT EXISTS import_batches (

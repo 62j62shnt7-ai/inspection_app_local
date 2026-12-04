@@ -1,7 +1,8 @@
 """Offline, report-only Excel inspection plans built from current application rules.
 
 A report is a dated snapshot, never an authoritative synchronization artifact.
-All counts represent independent OSI/Internal obligations, not asset counts.
+Scheduled totals count independent OSI/Internal obligations, not assets.
+Pending scope decisions are reported separately from scheduled obligations.
 """
 from calendar import month_abbr, month_name
 from contextlib import closing
@@ -117,8 +118,11 @@ def planning_records(assets, options):
     for asset in assets:
         if not _in_scope(asset, options): continue
         for inspection in asset.get('inspections', []):
-            if inspection.get('applicable') != 'Yes': continue
             if options['inspection_type'] and inspection.get('inspection_type') != options['inspection_type']: continue
+            if inspection.get('applicable') == 'Review':
+                unresolved.append(_record(asset, inspection, 'Scope decision required (not scheduled)', None))
+                continue
+            if inspection.get('applicable') != 'Yes': continue
             due = inspection.get('next_inspection_month')
             if inspection.get('review_status') == 'Review':
                 unresolved.append(_record(asset, inspection, 'Needs review', None))
@@ -234,7 +238,7 @@ def _overview(book, options, scheduled, overdue, unresolved, distribution, title
                      _scope_text(options), [34, 19, 19, 19, 19, 19, 19, 19])
     kpis = [('Total scheduled obligations',len(scheduled)), ('OSI obligations',sum(r[5]=='OSI' for r in scheduled)),
             ('Internal obligations',sum(r[5]=='Internal' for r in scheduled)), ('Outstanding overdue',len(overdue)),
-            ('Applicable undated / review',len(unresolved)),
+            ('Unscheduled / scope review',len(unresolved)),
             ('Generated (UTC)',datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC'))]
     for row_number, (label, value) in enumerate(kpis, 5):
         _text(ws,row_number,1,label); _text(ws,row_number,2,value)
@@ -250,7 +254,7 @@ def _overview(book, options, scheduled, overdue, unresolved, distribution, title
     ws.add_chart(chart,'F13')
     _text(ws,27,1,'Overdue totals use the reference month; obligations become overdue only after their due month ends.')
     _text(ws,28,1,'Prior-year overdue obligations remain outside selected-year totals. Current-year overdue may appear in both registers.')
-    _text(ws,29,1,'Undated and unresolved obligations are excluded from scheduled totals. Counts are independent inspections.')
+    _text(ws,29,1,'Undated inspections and pending scope reviews are excluded from scheduled totals. Counts are independent inspections.')
     _text(ws,30,1,'Optional detail-sheet exclusions do not change the overview KPI scope.')
     for row in range(27,31):
         ws.merge_cells(start_row=row,start_column=1,end_row=row,end_column=8)
@@ -268,7 +272,7 @@ def _notes(book, options):
           ['Scheduling','Only applicable inspections on active assets with a current valid next month and no current inspection review blocker enter the schedule.'],
           ['Month precision','YYYY-MM. An inspection is overdue only when its due month is earlier than the reference month.'],
           ['Overdue separation','The selected-year register excludes all previous-year obligations. The overdue register covers all prior due months in scope; current-year overdue can appear in both.'],
-          ['Undated / review','Includes condition-based undated obligations and current review findings. Unknown dates are never treated as overdue.'],
+          ['Undated / review','Includes undated obligations, review findings and pending scope decisions. Pending scope is not a confirmed obligation. Unknown dates are never treated as overdue.'],
           ['Service conditions','Raw service text and recorded conditions are preserved. Applicability and archive status follow current application logic; no engineering exclusion is inferred from free text.'],
           ['Source evidence','Available sheet and row references are shown. This report is not a source archive or a full database recovery artifact.'],
           ['Editing','Manual annotations or edits to this report are not authoritative database edits. Use Export Editable Database for synchronization.'],
@@ -358,7 +362,7 @@ def export_annual_workbook(store,path,options=None):
     if options['include_overdue'] and overdue:
         _table(book,'04 - Overdue Inspections','Outstanding Overdue Inspections',options,HEADERS,overdue,WIDTHS)
     if options['include_unscheduled'] and unresolved:
-        _table(book,'05 - Unscheduled Review','Applicable Unscheduled / Review Items',options,HEADERS,unresolved,WIDTHS)
+        _table(book,'05 - Unscheduled Review','Unscheduled / Scope Review Items',options,HEADERS,unresolved,WIDTHS)
     _notes(book,options)
     if options['monthly_sheets']:
         for month in range(1,13):

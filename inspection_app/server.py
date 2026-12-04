@@ -2,7 +2,7 @@ from .quality import list_snapshots,get_snapshot
 from .import_batches import list_staged_batches, list_import_history
 from .imports import resume_import
 from .quality import query_quality
-from .register import query_register, read_summaries
+from .register import query_register, read_summaries, browser_summary, read_browser_remarks
 from .consolidation import preview_consolidation, apply_consolidation
 from .quality import preview_bulk_correction, apply_bulk_correction, revert_bulk_correction, preview_bulk_verification, apply_bulk_verification
 from .recovery import export_master_package, restore_master_package, automatic_backup, configure_backup_folder, backup_status
@@ -31,8 +31,18 @@ from .reconciliation import reconcile_workbook, apply_reconciliation
 
 STATIC = Path(__file__).resolve().parent.parent / 'static'
 
-def create_server(store, port=0):
+def create_server(store, port=0, *, diagnostics=None, verbose=False):
     token = secrets.token_urlsafe(32)
+    import_stages = {
+        '/api/import/inspect':'Read workbook tabs', '/api/import/preview':'Preview import',
+        '/api/import/resolve':'Update import preview', '/api/import/apply':'Apply import',
+    }
+    def diagnostic(line):
+        if diagnostics:
+            try:
+                diagnostics(line)
+            except OSError:
+                pass  # A closed console cannot block a database operation.
     export_jobs={}
     export_jobs_lock=threading.Lock()
 
@@ -84,6 +94,23 @@ def create_server(store, port=0):
             if getattr(self, '_defer_response', False):
                 self._pending_response = (status, payload, content_type)
                 return
+            trace = getattr(self, '_import_trace', None)
+            if trace:
+                trace_id, stage, started = trace
+                elapsed = time.monotonic() - started
+                detail = ''
+                if isinstance(payload, dict):
+                    if status >= 400:
+                        detail = str(payload.get('error', ''))[:500]
+                    elif stage == 'Apply import':
+                        detail = f"{payload.get('imported', 0)} records saved"
+                    elif isinstance(payload.get('errors'), list) and payload['errors']:
+                        detail = f"{len(payload['errors'])} blocking preview errors; review the app"
+                    elif payload.get('unresolved_count'):
+                        detail = f"{payload['unresolved_count']} identity rows need review"
+                detail = ''.join(ch if ch.isprintable() else ' ' for ch in detail)
+                diagnostic(f"[import {trace_id}] {stage}: HTTP {status} in {elapsed:.2f}s" + (f" · {detail}" if detail else ""))
+                self._import_trace = None
             body = payload if isinstance(payload, bytes) else json.dumps(payload, ensure_ascii=False, default=str).encode()
             try:
                 self.send_response(status)
@@ -133,7 +160,7 @@ def create_server(store, port=0):
                     download_id=path.removeprefix('/api/excel/reconciled/')
                     if not re.fullmatch(r'reconciled-[a-f0-9]{24}',download_id):raise ValueError('Invalid workbook download')
                     output=Path(store.db_path).parent/'excel-reconciled'/(download_id+'.xlsx')
-                    if not output.is_file():raise ValueError('Reconciled workbook unavailable; export the current editable database again')
+                    if output.parent.is_symlink() or output.is_symlink() or not output.is_file():raise ValueError('Reconciled workbook unavailable; export the current editable database again')
                     return self.respond(200,output.read_bytes(),'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
                 if path.startswith('/api/excel/export-progress/'):
                     job_id=path.removeprefix('/api/excel/export-progress/')
@@ -182,7 +209,13 @@ def create_server(store, port=0):
                 if path == '/api/assets':
                     with closing(sqlite3.connect(store.db_path)) as conn:
                         from .quality import read_assets
-                        rows = read_summaries(conn) if params.get('summary')==['1'] else read_assets(conn)
+                        summary = params.get('summary', [''])[0]
+                        if summary == 'remarks':
+                            rows = read_browser_remarks(conn)
+                        elif summary == 'overview':
+                            rows = [browser_summary(asset) for asset in read_summaries(conn)]
+                        else:
+                            rows = read_summaries(conn) if summary == '1' else read_assets(conn)
                     return self.respond(200,rows)
                 if path.startswith('/api/assets/'):
                     return self.respond(200,store.get_asset(unquote(path.removeprefix('/api/assets/'))))
@@ -208,7 +241,22 @@ def create_server(store, port=0):
             self.mutate()
         def do_PUT(self): self.mutate()
         def mutate(self):
+            stage = import_stages.get(urlparse(self.path).path)
+            if stage:
+                self._import_trace = (secrets.token_hex(3), stage, time.monotonic())
+                diagnostic(f"[import {self._import_trace[0]}] {stage}: started")
             return self.run_locked(self._mutate)
+
+        def import_progress(self, detail):
+            trace = getattr(self, '_import_trace', None)
+            if trace:
+                diagnostic(f"[import {trace[0]}] {trace[1]}: {detail}")
+
+        def import_exception(self):
+            trace = getattr(self, '_import_trace', None)
+            if trace and verbose:
+                import traceback
+                diagnostic(f"[import {trace[0]}] {trace[1]} details:\n" + traceback.format_exc())
         def _mutate(self):
             if not self.permitted(True): return self.respond(403,{'error':'Forbidden'})
             try:
@@ -374,7 +422,7 @@ def create_server(store, port=0):
                 if path == '/api/backup':
                     status=automatic_backup(store,force=True)
                     return self.respond(200,{'path':status['local_path'],'independent_success':status.get('independent_success',False),'warning':status.get('error')})
-                if path == '/api/import/apply': return self.respond(200,apply_import(store,data['token'],data.get('mode','merge'),data.get('acknowledge_coverage',False)))
+                if path == '/api/import/apply': return self.respond(200,apply_import(store,data['token'],data.get('mode','merge'),data.get('acknowledge_coverage',False),progress=self.import_progress))
                 if path == '/api/assets' and self.command == 'POST': return self.respond(201,store.save_asset(None,data,None))
                 if path.startswith('/api/assets/') and self.command == 'PUT':
                     return self.respond(200,store.save_asset(unquote(path.removeprefix('/api/assets/')),data['asset'],data['version']))

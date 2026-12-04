@@ -46,17 +46,26 @@ test('main served script can render an import preview without loading a second s
  ctx.renderImportPreview({token:'preview',format:'legacy',conflicts:[],partial:false,counts:{Assets:1,'Inspection Plan':1,'Review Items':0},additions:1,updates:0,retained:0,errors:[],comparison:[],included_sheets:['FLs'],excluded_sheets:[],sheet_summary:[]});
  assert.match(nodes['#import-result'].children[0].textContent,/1 assets/);assert.equal(nodes['#apply'].hidden,false);
  const all=n=>[n,...n.children.flatMap(all)],custom=all(nodes['#custom-end-host']).find(n=>n.id==='custom-end');assert.ok(custom);assert.equal(custom.type,'text');assert.ok(all(nodes['#custom-end-host']).some(n=>n.className==='month-picker-toggle'));
+ const comparison=Array.from({length:201},(_,i)=>({status:'new',id:String(i),name:'Asset '+i}));
+ ctx.renderImportPreview({token:'preview2',format:'cleaned',conflicts:[],partial:false,counts:{Assets:201,'Inspection Plan':201,'Review Items':0},additions:201,updates:0,retained:0,errors:[],comparison,included_sheets:[],excluded_sheets:[],sheet_summary:[]});
+ const detail=all(nodes['#import-result']).find(n=>n.className==='comparison'),[, ,rows,more]=detail.children;
+ assert.equal(rows.children.length,0);
+ detail.open=true;detail.ontoggle();
+ assert.equal(rows.children.length,100);
+ more.onclick();assert.equal(rows.children.length,200);
+ more.onclick();assert.equal(rows.children.length,201);assert.equal(more.hidden,true);
+
 });
 test('view switching leaves nested content regions available inside the active view',()=>{
  const top={id:'import',hidden:true},nested={id:undefined,hidden:false},nav={dataset:{view:'import'},classList:{toggle(){}}};
  const document={querySelectorAll(selector){if(selector==='main > section')return[top];if(selector==='main section')return[top,nested];if(selector==='nav button')return[nav];return[]}};
- const ctx=vm.createContext({document,message(){},loadBackups(){},loadBackupStatus(){},loadStagedImports(){},loadImportHistory(){},renderImportProgress(){}});
+ const ctx=vm.createContext({document,activeView:'dashboard',cancelRegisterSearch(){},message(){},loadBackups(){},loadBackupStatus(){},loadStagedImports(){},loadImportHistory(){},renderImportProgress(){}});
  vm.runInContext(getFunction('show'),ctx);ctx.show('import');
- assert.equal(top.hidden,false);assert.equal(nested.hidden,false);
+ assert.equal(top.hidden,false);assert.equal(nested.hidden,false);assert.equal(ctx.activeView,'import');
 });
 function importContext(){
  function node(tag='div',text=''){return {tagName:tag,textContent:text,children:[],hidden:false,disabled:false,value:'merge',checked:false,dataset:{},classList:{toggle(){}},append(...xs){this.children.push(...xs)},prepend(...xs){this.children.unshift(...xs)},replaceChildren(...xs){this.children=xs},setAttribute(){}}}
- const nodes={};const ctx=vm.createContext({$:s=>s==='#import-mode-impact'?(nodes[s]??null):(nodes[s]??=node()),el:node,importInfo:{format:'legacy',sheets:[{name:'FLs',role:'assets'},{name:'Coolers',role:'reference'}]},importSelection:new Set(['FLs','Coolers']),previewToken:'old',importGeneration:0,importBusy:false,importReview:{partial:false,token:null,conflicts:[],decisions:new Map(),dirty:new Set()}});
+ const nodes={};const ctx=vm.createContext({$:s=>s==='#import-mode-impact'?(nodes[s]??null):(nodes[s]??=node()),el:node,importInfo:{format:'legacy',sheets:[{name:'FLs',role:'assets'},{name:'Coolers',role:'reference'}]},importSelection:new Set(['FLs','Coolers']),importCommitPending:false,previewToken:'old',importGeneration:0,importBusy:false,importReview:{partial:false,token:null,conflicts:[],decisions:new Map(),dirty:new Set()}});
  for(const name of ['invalidateImportPreview','updateImportSelection','selectedImportMode','updateImportMode','renderImportSheets','importSelectionNames','importResponseIsCurrent','rememberImportDraft','restoreImportDraft','clearImportDraft','stageImportChoices','simpleImportPair','importPairActions','renderImportPairChoice'])vm.runInContext(getFunction(name),ctx);
  return {ctx,nodes};
 }
@@ -272,10 +281,11 @@ test('confirmed reconciliation matches and selected proposals can be shown witho
  const result=ctx.buildConfirmedReconHighlights(rows);assert.equal(result.a[0].changes.next_inspection_month,'2027-02');assert.equal(result.a[0].inspection_type,'Internal');assert.equal(result.b.length,1);assert.equal(result.c,undefined);assert.equal(result.d,undefined);
 });
 test('dashboard attention explains review flags, recorded conditions, and missing dates separately',()=>{
- const ctx=vm.createContext({});vm.runInContext(getFunction('inspectionAttention'),ctx);
+ const ctx=vm.createContext({});vm.runInContext(getFunction('scopeNeedsDecision'),ctx);vm.runInContext(getFunction('inspectionAttention'),ctx);
  assert.deepEqual(JSON.parse(JSON.stringify(ctx.inspectionAttention({review_status:'Review',review_reason:'Ambiguous date',next_original:'TBC'}))),{kind:'review',label:'Needs review',detail:'Ambiguous date',original:'TBC'});
  assert.equal(ctx.inspectionAttention({scheduling_condition:'OOS'}).label,'OOS');
  assert.equal(ctx.inspectionAttention({}).label,'No scheduled date');
+ assert.equal(ctx.inspectionAttention({applicable:'Review',next_original:'Out of Scope'}).label,'Scope decision required');
 });
 
 test('source navigation exits both reconciliation-only views',()=>{
@@ -288,7 +298,7 @@ test('source navigation exits both reconciliation-only views',()=>{
 test('dashboard summary and aging cards exit reconciliation restrictions',()=>{
  function node(){return {value:'',children:[],dataset:{},classList:{add(){}},append(...xs){this.children.push(...xs)},replaceChildren(...xs){this.children=xs},setAttribute(){}}}
  const nodes={};const ctx=vm.createContext({$:s=>s==='#import-mode-impact'?(nodes[s]??null):(nodes[s]??=node()),assets:[],onlyRecentRecon:true,onlyConfirmedRecon:true,assetPage:4,Date,el:()=>node(),active:()=>true,applicable:()=>true,currentMonth:()=> '2026-11',addMonths:()=> '2027-02',queuePanel:()=>node(),renderSheetShortcuts(){},show(){}});
- vm.runInContext(getFunction('renderDashboard'),ctx);ctx.renderDashboard();
+ vm.runInContext(getFunction('scopeNeedsDecision'),ctx);vm.runInContext(getFunction('renderDashboard'),ctx);ctx.renderDashboard();
  for(const card of [...nodes['#cards'].children,...nodes['#aging-panel'].children[1].children]){
   ctx.onlyRecentRecon=true;ctx.onlyConfirmedRecon=true;ctx.assetPage=4;card.onclick();
   assert.equal(ctx.onlyRecentRecon,false);assert.equal(ctx.onlyConfirmedRecon,false);assert.equal(ctx.assetPage,1);
@@ -373,7 +383,7 @@ test('register and reconciliation search use search controls while asset numbers
 });
 
 test('yearly export omissions explain review, undated and earlier due months',()=>{
- const ctx=vm.createContext({active:a=>a.record_status!=='Archived',applicable:i=>i.applicable==='Yes'});vm.runInContext(getFunction('yearlyOmissions'),ctx);
+ const ctx=vm.createContext({active:a=>a.record_status!=='Archived',applicable:i=>i.applicable==='Yes'});vm.runInContext(getFunction('scopeNeedsDecision'),ctx);vm.runInContext(getFunction('yearlyOmissions'),ctx);
  const records=[{id:'a',name:'A',inspections:[{inspection_type:'OSI',applicable:'Yes',review_status:'Review',next_inspection_month:'2027-04'},{inspection_type:'Internal',applicable:'Yes',next_inspection_month:null}]},{id:'b',name:'B',inspections:[{inspection_type:'OSI',applicable:'Yes',next_inspection_month:'2026-01'}]}];
  const report=ctx.yearlyOmissions(records,'2027','','',false);
  assert.deepEqual(Array.from(report,r=>r.reason),['Needs review','No next month / scheduling condition','Due before selected year; carry-over is off']);
@@ -411,7 +421,7 @@ test('dashboard separates condition schedules from inspections needing checking'
  function node(){return {value:'',children:[],dataset:{},classList:{add(){}},append(...xs){this.children.push(...xs)},replaceChildren(...xs){this.children=xs},setAttribute(){}}}
  const nodes={},queues=[];
  const ctx=vm.createContext({$:s=>nodes[s]??=node(),assets:[{name:'Condition',inspections:[{applicable:'Yes',scheduling_condition:'OOS'}]},{name:'Problem',inspections:[{applicable:'Yes',review_status:'Review',review_reason:'Missing schedule'}]}],Date,el:()=>node(),active:()=>true,applicable:i=>i.applicable==='Yes',currentMonth:()=> '2026-11',addMonths:()=> '2027-02',queuePanel(title,description,rows){queues.push({title,rows});return node()},renderSheetShortcuts(){}});
- vm.runInContext(getFunction('renderDashboard'),ctx);ctx.renderDashboard();
+ vm.runInContext(getFunction('scopeNeedsDecision'),ctx);vm.runInContext(getFunction('renderDashboard'),ctx);ctx.renderDashboard();
  assert.deepEqual(Array.from(queues.find(q=>q.title==='Needs a closer look').rows,r=>r[1].name),['Problem']);
  assert.deepEqual(Array.from(queues.find(q=>q.title==='Scheduled by condition').rows,r=>r[1].name),['Condition']);
 });
@@ -419,7 +429,7 @@ test('dashboard separates condition schedules from inspections needing checking'
 test('register local review and attention filters agree with asset and schedule checks',()=>{
  const filters={search:'',sheet:'',status:'active',family:'',service:'','review-filter':'review','due-filter':'',period:'3'};
  const ctx=vm.createContext({$:s=>({value:filters[s.slice(1)]}),onlyRecentRecon:false,onlyConfirmedRecon:false,currentMonth:()=> '2026-11',addMonths:()=> '2027-02',applicable:i=>i.applicable==='Yes',active:()=>true,matchesAssetSearch:()=>true});
- vm.runInContext(getFunction('matches'),ctx);
+ vm.runInContext(getFunction('scopeNeedsDecision'),ctx);vm.runInContext(getFunction('matches'),ctx);
  assert.equal(ctx.matches({quality_status:'Needs checking',asset_review_reasons:['Missing name']}),true);
  filters['review-filter']='';filters['due-filter']='attention';
  assert.equal(ctx.matches({inspections:[{applicable:'Yes',scheduling_condition:'OOS'}]}),false);

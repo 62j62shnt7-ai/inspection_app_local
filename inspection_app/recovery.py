@@ -1,7 +1,7 @@
 """Portable checksummed recovery packages and independent backup status."""
 from . import payloads
 from contextlib import closing
-from datetime import datetime, date, timezone
+from datetime import datetime, date, timezone, timedelta
 from pathlib import Path
 import hashlib
 import json
@@ -13,6 +13,49 @@ import tempfile
 from zipfile import ZipFile, ZIP_DEFLATED, BadZipFile
 from .store import serialized
 from .backups import create_backup, restore_backup, compact_database_copy
+from .backup_retention import RETENTION, prune_routine_copies, record_routine_copy, routine_filename, valid_owner
+
+
+_DIGEST = re.compile(r'[a-f0-9]{64}\Z')
+_INDEPENDENT_RETRY_DELAY = timedelta(minutes=5)
+_FOLDER_SETUP_NOTICE = 'Backup folder selected. Run Back up and test copy to verify it.'
+
+
+def source_evidence(conn, include_staged=True):
+    """Return required/deleted digests for the committed (and active staged) imports."""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='import_batches'").fetchone():
+        return set(), set()
+    states = ('committed', 'staged') if include_staged else ('committed',)
+    required, deleted = set(), set()
+    for digest, raw in conn.execute("SELECT digest,contents FROM import_batches WHERE state IN ("+','.join('?'*len(states))+")", states):
+        if not isinstance(digest, str) or not _DIGEST.fullmatch(digest):
+            raise ValueError('Invalid source archive digest in import history')
+        batch = payloads.loads(raw)
+        (deleted if batch.get('evidence_deleted') or batch.get('source_archive_deleted') else required).add(digest)
+    return required, deleted-required
+
+
+def _file_digest(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def source_archive_status(store,include_staged=False):
+    """Check restored originals, not merely the existence of a named file."""
+    folder = Path(store.db_path).parent/'source-archives'
+    unavailable = set()
+    with closing(sqlite3.connect(store.db_path)) as conn:
+        required, deleted = source_evidence(conn, include_staged=include_staged)
+    if folder.is_symlink() or not folder.is_dir():
+        return required, deleted
+    for digest in required:
+        path = folder/(digest+'.xlsx')
+        try:
+            if path.is_symlink() or not path.is_file() or _file_digest(path)!=digest:
+                unavailable.add(digest)
+        except OSError:
+            unavailable.add(digest)
+    return unavailable, deleted
 
 
 def _settings(conn):
@@ -23,6 +66,30 @@ def _settings(conn):
 
 def _save_settings(conn,settings):
     conn.execute('INSERT OR REPLACE INTO backup_settings VALUES (1,?)',(json.dumps(settings),))
+
+
+def _status_view(settings):
+    status={key:value for key,value in settings.items() if key not in ('routine_owner','routine_copies','routine_warnings')}
+    # Older releases wrote an informational setup prompt into the error field.
+    # It never meant a copy failed or that the tested folder could not be written.
+    if status.get('folder') and status.get('error') == _FOLDER_SETUP_NOTICE:
+        status['error'] = None
+    if status.get('folder') and not status.get('independent_success') and not status.get('error'):
+        status['independent_pending'] = True
+    status['retention']=RETENTION.copy()
+    warnings=settings.get('routine_warnings',{})
+    if warnings:status['retention_warning']=' '.join(warnings.values())
+    return status
+
+
+def _record_for_retention(settings,kind,path,replacements):
+    catalog=settings.setdefault('routine_copies',{}).setdefault(kind,{})
+    warnings=settings.setdefault('routine_warnings',{})
+    try:
+        replacement=record_routine_copy(kind,settings['routine_owner'],path,catalog)
+        replacements.append((kind,replacement,catalog))
+    except (OSError,ValueError):
+        warnings[kind]=f'The {kind} backup was saved, but older routine copies could not be reviewed safely.'
 
 
 @serialized
@@ -42,7 +109,7 @@ def invalidate_deleted_local_backup(store,deleted_paths):
 @serialized
 def backup_status(store):
     with closing(sqlite3.connect(store.db_path)) as conn,conn:
-        return _settings(conn)
+        return _status_view(_settings(conn))
 
 
 @serialized
@@ -63,8 +130,11 @@ def configure_backup_folder(store,folder):
     with closing(sqlite3.connect(store.db_path)) as conn,conn:
         settings=_settings(conn)
         if settings.get('folder')!=str(destination) or not settings.get('independent_success'):
-            for key in ('day','independent_at','independent_path'):settings.pop(key,None)
-            settings.update(independent_success=False,error='Backup folder selected. Run Back up and test copy to verify it.')
+            for key in ('independent_day','independent_at','independent_path','independent_retry_at','independent_folder_unavailable'):
+                settings.pop(key,None)
+            settings.update(independent_success=False,error=None)
+        if settings.get('folder')!=str(destination):
+            settings.get('routine_warnings',{}).pop('independent',None)
         settings['folder']=str(destination);_save_settings(conn,settings)
     return backup_status(store)
 
@@ -79,27 +149,27 @@ def export_master_package(store,destination,allow_missing_sources=False):
         unavailable=set()
         relocations={}
         with closing(sqlite3.connect(database)) as conn:
-            has_batches=conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='import_batches'").fetchone()
-            required={digest for digest,raw in conn.execute("SELECT digest,contents FROM import_batches WHERE state IN ('committed','staged')") if not any(payloads.loads(raw).get(key) for key in ('evidence_deleted','source_archive_deleted'))} if has_batches else set()
-        for digest in required:
-            archive=Path(store.db_path).parent/'source-archives'/(digest+'.xlsx')
-            if not archive.is_file():
+            required,_=source_evidence(conn)
+        archives=Path(store.db_path).parent/'source-archives'
+        if archives.is_symlink():
+            raise ValueError('Source archive folder cannot be a symbolic link')
+        for digest in sorted(required):
+            path=archives/(digest+'.xlsx')
+            if path.is_symlink(): raise ValueError('Source archive cannot be a symbolic link')
+            if not path.is_file():
                 if not allow_missing_sources:raise ValueError('Required source archive is missing: '+digest)
                 unavailable.add(digest)
-        archives=Path(store.db_path).parent/'source-archives'
-        if archives.is_dir():
-            for path in archives.glob('*.xlsx'):
-                if path.is_symlink(): raise ValueError('Source archive cannot be a symbolic link')
-                actual=hashlib.sha256(path.read_bytes()).hexdigest()
-                if actual!=path.stem:
-                    if not allow_missing_sources or not re.fullmatch(r'[a-f0-9]{64}',path.stem):
-                        raise ValueError('Source archive checksum mismatch: '+path.name)
-                    # Preserve damaged bytes, without pretending that they are
-                    # the original workbook identified by the database digest.
-                    unavailable.add(path.stem);relocations[path.stem]=actual
-                files['source-archives/'+actual+'.xlsx']=path
+                continue
+            actual=_file_digest(path)
+            if actual!=digest:
+                if not allow_missing_sources:
+                    raise ValueError('Source archive checksum mismatch: '+path.name)
+                # Safety packages retain damaged bytes at a referenced source
+                # path without representing them as the original workbook.
+                unavailable.add(digest);relocations[digest]=actual
+            files['source-archives/'+actual+'.xlsx']=path
         manifest={'format':'inspection-master-recovery','version':1,'created_at':datetime.now(timezone.utc).isoformat(),
-                  'files':{name:hashlib.sha256(path.read_bytes()).hexdigest() for name,path in files.items()}}
+                  'files':{name:_file_digest(path) for name,path in files.items()}}
         # Misnamed archives may supply another expected digest (including a
         # pair of swapped files). Availability describes the final package.
         unavailable.difference_update(name.split('/')[-1][:-5] for name in files if name.startswith('source-archives/'))
@@ -111,6 +181,8 @@ def export_master_package(store,destination,allow_missing_sources=False):
                 package.writestr('manifest.json',json.dumps(manifest,ensure_ascii=False))
                 for name,path in files.items():package.write(path,name)
             validate_restore_package(temporary)
+            with open(temporary,'r+b') as stream:
+                os.fsync(stream.fileno())
             os.replace(temporary,destination)
         finally:Path(temporary).unlink(missing_ok=True)
     return destination
@@ -142,10 +214,10 @@ def validate_restore_package(path):
                 database=Path(tmp)/'master.db';database.write_bytes(package.read('master.db'))
                 with closing(sqlite3.connect(database)) as conn:
                     payloads.validate_payloads(conn)
-                    has_batches=conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='import_batches'").fetchone()
-                    if has_batches:
-                        for digest,raw in conn.execute("SELECT digest,contents FROM import_batches WHERE state IN ('committed','staged')"):
-                            if not any(payloads.loads(raw).get(key) for key in ('evidence_deleted','source_archive_deleted')) and digest not in unavailable and 'source-archives/'+digest+'.xlsx' not in manifest['files']:raise ValueError('Required source archive is missing from recovery package')
+                    required,_=source_evidence(conn)
+                    for digest in required-set(unavailable):
+                        if 'source-archives/'+digest+'.xlsx' not in manifest['files']:
+                            raise ValueError('Required source archive is missing from recovery package')
             return manifest
     except (BadZipFile,KeyError,TypeError,json.JSONDecodeError) as exc:
         raise ValueError('Invalid recovery package') from exc
@@ -155,10 +227,17 @@ def validate_restore_package(path):
 def restore_master_package(store,path):
     manifest=validate_restore_package(path)
     # Validate the database before installing any archives or replacing live data.
+    # A committed cleanup must finish against its original DB before installing
+    # incoming archives. Legacy ZIPs may contain unreferenced files; keep those
+    # intact in the supplied ZIP without adding them to the live archive folder.
+    from .cleanup import recover_pending_cleanup
+    recover_pending_cleanup(store)
     with tempfile.TemporaryDirectory() as tmp,ZipFile(path) as package:
         database=Path(tmp)/'master.db';database.write_bytes(package.read('master.db'))
         from .backups import validate_database
         validate_database(store,database)
+        with closing(sqlite3.connect(database)) as conn:
+            required,_=source_evidence(conn)
         folder=Path(store.db_path).parent/'source-archives'
         if folder.is_symlink(): raise ValueError('Source archive folder cannot be a symbolic link')
         folder.mkdir(exist_ok=True)
@@ -185,11 +264,12 @@ def restore_master_package(store,path):
         installed=[]
         replaced=[]
         try:
-            for name in manifest['files']:
-                if not name.startswith('source-archives/'):continue
+            for digest in sorted(required):
+                name='source-archives/'+digest+'.xlsx'
+                if name not in manifest['files']:continue
                 target=folder/Path(name).name
                 if target.is_symlink(): raise ValueError('Source archive cannot be a symbolic link')
-                if target.exists() and hashlib.sha256(target.read_bytes()).hexdigest()==manifest['files'][name]:
+                if target.is_file() and _file_digest(target)==manifest['files'][name]:
                     continue
                 fd,temporary=tempfile.mkstemp(dir=folder,suffix='.partial')
                 try:
@@ -218,21 +298,83 @@ def restore_master_package(store,path):
 
 @serialized
 def automatic_backup(store,force=False):
-    settings=backup_status(store)
+    with closing(sqlite3.connect(store.db_path)) as conn,conn:
+        settings=_settings(conn)
+        if not force and not valid_owner(settings.get('routine_owner')):
+            settings['routine_owner']=secrets.token_hex(16)
+            settings.pop('routine_copies',None)
+            settings.pop('routine_warnings',None)
+            _save_settings(conn,settings)
+    routine_owner=None if force else settings['routine_owner']
+    replacements=[]
     today=date.today().isoformat()
-    if not force and settings.get('day')==today:return settings
-    local=create_backup(store, compress=True)
-    settings.update(day=today,local_success=True,local_path=str(local),local_at=datetime.now(timezone.utc).isoformat(),independent_success=False,error=None)
+    now=datetime.now(timezone.utc)
+    local_needed=force or not settings.get('local_success') or settings.get('day')!=today
+    if local_needed:
+        local=create_backup(store,compress=True,routine_owner=routine_owner)
+        settings.update(day=today,local_success=True,local_path=str(local),local_at=now.isoformat())
+        if routine_owner:_record_for_retention(settings,'local',local,replacements)
     folder=settings.get('folder')
     if folder:
-        try:
+        # Old settings only stored "day"; infer their independent day without
+        # confusing it with a local copy made after an independent failure.
+        independent_day=settings.get('independent_day')
+        if not independent_day and settings.get('independent_success'):
+            if settings.get('independent_at'):
+                try: independent_day=datetime.fromisoformat(settings['independent_at']).astimezone().date().isoformat()
+                except (TypeError, ValueError): pass
+            if independent_day:
+                settings['independent_day']=independent_day
+        if force or independent_day!=today or not settings.get('independent_success'):
             destination=Path(folder)
-            if not destination.is_dir():raise ValueError('Independent backup folder is unavailable')
-            target=destination/('inspection-recovery-'+datetime.now().strftime('%Y%m%d-%H%M%S')+'-'+secrets.token_hex(4)+'.zip')
-            export_master_package(store,target)
-            settings.update(independent_success=True,independent_at=datetime.now(timezone.utc).isoformat(),independent_path=str(target))
-        except (OSError,ValueError,sqlite3.DatabaseError) as exc:
-            settings['error']=str(exc)
-    else:settings['error']='Choose an independent backup folder in Data & backups'
+            try:
+                retry_at=datetime.fromisoformat(settings.get('independent_retry_at',''))
+                cooling_down=now<retry_at
+            except (TypeError, ValueError):
+                cooling_down=False
+            # Following a disconnect, the next ordinary edit can retry as
+            # soon as the folder is reachable. Other failures back off.
+            returned=bool(settings.get('independent_folder_unavailable')) and _folder_available(destination)
+            if force or not cooling_down or returned:
+                folder_available=_folder_available(destination)
+                try:
+                    if not folder_available:raise ValueError('Independent backup folder is unavailable')
+                    stamp=datetime.now()
+                    nonce=secrets.token_hex(4)
+                    filename=(routine_filename('independent',routine_owner,stamp,nonce) if routine_owner else
+                              f'inspection-recovery-{stamp:%Y%m%d-%H%M%S}-{nonce}.zip')
+                    target=destination/filename
+                    export_master_package(store,target)
+                    settings.update(independent_success=True,independent_day=today,independent_at=datetime.now(timezone.utc).isoformat(),independent_path=str(target),error=None)
+                    for key in ('independent_retry_at','independent_folder_unavailable'):
+                        settings.pop(key,None)
+                    if routine_owner:_record_for_retention(settings,'independent',target,replacements)
+                except (OSError,ValueError,sqlite3.DatabaseError) as exc:
+                    settings.update(independent_success=False,error=str(exc),independent_retry_at=(now+_INDEPENDENT_RETRY_DELAY).isoformat(),independent_folder_unavailable=not folder_available)
+            elif not local_needed:
+                return _status_view(settings)
+        elif not local_needed:
+            return _status_view(settings)
+    elif local_needed or not settings.get('error'):
+        settings.update(independent_success=False,error='Choose an independent backup folder in Data & backups')
+    else:
+        return _status_view(settings)
     with closing(sqlite3.connect(store.db_path)) as conn,conn:_save_settings(conn,settings)
-    return settings
+    if replacements:
+        warnings=settings.setdefault('routine_warnings',{})
+        for kind,path,catalog in replacements:
+            try:
+                failed=prune_routine_copies(kind,routine_owner,path,catalog)
+                if failed:
+                    warnings[kind]=f'{failed} older {kind} routine backup(s) could not be removed. They were left in place.'
+                else:
+                    warnings.pop(kind,None)
+            except (OSError,ValueError):
+                warnings[kind]=f'The {kind} backup was saved, but older routine copies could not be reviewed safely.'
+        with closing(sqlite3.connect(store.db_path)) as conn,conn:_save_settings(conn,settings)
+    return _status_view(settings)
+
+
+def _folder_available(path):
+    try: return not path.is_symlink() and path.is_dir() and path.resolve()==path
+    except OSError: return False

@@ -9,6 +9,7 @@ import copy
 from .store import serialized
 from .mutations import next_revision, record_event
 from .validation import fingerprint, validate_record, RULES_VERSION
+from .scope import OWNER_SCOPE_KEY, owner_scope, scope_protection, effective_scope
 
 
 def verification_fields(asset):
@@ -18,7 +19,7 @@ def verification_fields(asset):
     result['context'] = {k:asset.get(k) for k in ('location_from','unit_or_location_to','plant','field','parent_group')}
     for inspection in asset.get('inspections', []):
         for key,value in inspection.items():
-            if key not in ('asset_id','inspection_id'):
+            if key not in ('asset_id','inspection_id',OWNER_SCOPE_KEY):
                 result['inspections.'+inspection['inspection_type']+'.'+key] = value
     for collection,identifier in [('notes','note_id'),('technical_details','field_id')]:
         for item in asset.get(collection,[]):
@@ -28,8 +29,10 @@ def verification_fields(asset):
 
 
 def field_fingerprint(asset, field):
-    values = verification_fields(asset)
-    value = values.get(field)
+    return _value_fingerprint(asset, field, verification_fields(asset).get(field))
+
+
+def _value_fingerprint(asset, field, value):
     # Applicability is an engineering decision dependent on the family.
     if field.startswith('inspections.') and field.endswith('.applicable'):
         value = [asset.get('family'), value]
@@ -39,11 +42,25 @@ def field_fingerprint(asset, field):
 def current_verifications(conn, asset):
     rows = conn.execute('SELECT field, fingerprint FROM field_verifications WHERE asset_id=? AND active=1 ORDER BY verification_id', (asset['id'],))
     latest = dict(rows)
-    return {key for key,value in latest.items() if field_fingerprint(asset, key)==value}
+    if not latest: return set()
+    values = verification_fields(asset)
+    return {key for key,value in latest.items() if _value_fingerprint(asset,key,values.get(key))==value}
 
 
-def read_assets(conn):
-    return [{'id':a,'name':n,'family':f,'version':v,**json.loads(raw)} for a,n,f,v,raw in conn.execute('SELECT id,name,family,version,details FROM assets ORDER BY name COLLATE NOCASE')]
+def read_assets(conn, asset_ids=None):
+    def decode(rows):
+        return [effective_scope(conn, {'id':a,'name':n,'family':f,'version':v,**json.loads(raw)}) for a,n,f,v,raw in rows]
+    query = 'SELECT id,name,family,version,details FROM assets'
+    if asset_ids is None:
+        return decode(conn.execute(query+' ORDER BY name COLLATE NOCASE'))
+    # Keep bindings below SQLite's legacy 999-variable ceiling. Bulk callers
+    # iterate their selected IDs, not the query order, to preserve evidence order.
+    result = []
+    for start in range(0,len(asset_ids),500):
+        chunk = asset_ids[start:start+500]
+        marks = ','.join('?' for _ in chunk)
+        result.extend(decode(conn.execute(query+f' WHERE id IN ({marks})',chunk)))
+    return result
 
 
 @serialized
@@ -105,17 +122,25 @@ def invalidate_verifications(conn, asset_id, before, after):
     fields={row[0] for row in conn.execute('SELECT DISTINCT field FROM field_verifications WHERE asset_id=? AND active=1',(asset_id,))}
     old={'id':asset_id,**before}
     new={'id':asset_id,**after} if after is not None else None
+    old_values = verification_fields(old)
+    new_values = verification_fields(new) if new is not None else {}
     for field in fields:
-        if new is None or field_fingerprint(old,field)!=field_fingerprint(new,field):
+        if new is None or _value_fingerprint(old,field,old_values.get(field))!=_value_fingerprint(new,field,new_values.get(field)):
             conn.execute('UPDATE field_verifications SET active=0 WHERE asset_id=? AND field=?',(asset_id,field))
     for issue_id,rule,field,stored in conn.execute("SELECT issue_id,rule_id,field,fingerprint FROM quality_issues WHERE asset_id=? AND state IN ('resolved','accepted_exception')",(asset_id,)).fetchall():
         finding={'rule_id':rule,'field':field,'value_fingerprint':stored}
         if new is None or issue_fingerprint(old,finding)!=issue_fingerprint(new,finding):
             conn.execute("UPDATE quality_issues SET state='superseded' WHERE issue_id=?",(issue_id,))
-    if new is None or verification_fields(old)['identity']!=verification_fields(new)['identity']:
+    if new is None or old_values['identity']!=new_values['identity']:
         shared={(key,canonical_identifier(record.get(key))) for record in (old,new or {}) for key in ('tag_original','asset_number_original') if canonical_identifier(record.get(key))}
-        for peer_id,raw in conn.execute('SELECT id,details FROM assets').fetchall():
-            if peer_id==asset_id:continue
+        if not shared: return
+        # A peer without a current collision disposition cannot be invalidated.
+        # Read candidate peers by primary key instead of decoding the entire
+        # master for each location, name, tag, or other identity correction.
+        peers = conn.execute("""SELECT id,details FROM assets WHERE id != ? AND id IN (
+                       SELECT asset_id FROM quality_issues
+                       WHERE state IN ('resolved','accepted_exception') AND rule_id='identity-collision')""",(asset_id,)).fetchall()
+        for peer_id,raw in peers:
             peer=json.loads(raw)
             if any((key,canonical_identifier(peer.get(key))) in shared for key in ('tag_original','asset_number_original')):
                 conn.execute("UPDATE quality_issues SET state='superseded' WHERE asset_id=? AND rule_id='identity-collision' AND state IN ('accepted_exception','resolved')",(peer_id,))
@@ -214,9 +239,23 @@ def asset_verification(store, asset_id):
         return {'asset_id':asset['id'],'version':asset['version'],'history':history,'source':{'sheet':asset.get('source_sheet'),'row':asset.get('source_row')},'fields':[{'field':k,'value':v,'verified':k in verified,'required':k in required_fields(asset)} for k,v in verification_fields(asset).items()]}
 
 
-def protect_verified_fields(conn, current, incoming):
+def protect_verified_fields(conn, current, incoming, previous_source=None):
     """Preserve verified master fields; record every incoming difference."""
     verified=current_verifications(conn,current)
+    # Compare the live owner's value to the previous *workbook* value, not
+    # just to the next workbook. Retain the decision even when a later file agrees.
+    previous = {r.get('inspection_type'): r for r in (previous_source or {}).get('inspections', [])}
+    old = {r.get('inspection_type'): r for r in current.get('inspections', [])}
+    scope_effects = {}
+    for row in incoming.get('inspections', []):
+        kind = row.get('inspection_type')
+        before = old.get(kind)
+        if not before or not owner_scope(before, previous.get(kind)):
+            continue
+        row[OWNER_SCOPE_KEY] = before['applicable']
+        effect = scope_protection(before, previous.get(kind), row.get('applicable'))
+        if effect:
+            scope_effects[f'inspections.{kind}.applicable'] = effect
     populated_blanks=set()
     current_values,incoming_values=verification_fields(current),verification_fields(incoming)
     for field,before in current_values.items():
@@ -225,7 +264,7 @@ def protect_verified_fields(conn, current, incoming):
         if after is None or after=='' or (field=='name' and after=='(unnamed asset)') or (field=='family' and after=='Unknown'):populated_blanks.add(field)
     for composite in ('identity','context'):
         if composite in verified: verified.update(verification_fields(current)[composite])
-    for field in sorted(verified|populated_blanks):
+    for field in sorted(verified|populated_blanks|scope_effects.keys()):
         if field in ('identity','context'): continue
         before=verification_fields(current).get(field)
         after=verification_fields(incoming).get(field)
@@ -248,6 +287,10 @@ def protect_verified_fields(conn, current, incoming):
         issue_id=fingerprint(['incoming-difference',current['id'],field,before,after])
         severity='blocking' if field in verified else 'warning'
         message='Incoming '+field+(' differs from verified master; retained verified value. Incoming: ' if field in verified else ' is blank; retained populated master value. Incoming: ')+json.dumps(after,ensure_ascii=False)
+        if field in scope_effects and field not in verified:
+            if not scope_effects[field]['review']: continue
+            severity = 'blocking'
+            message = f"Incoming {field}: workbook {after}, master {before}. Retained the owner's scope decision. Review the changed workbook scope."
         conn.execute('INSERT OR IGNORE INTO quality_issues(issue_id,asset_id,rule_id,field,severity,message,fingerprint,state,expected_fingerprint) VALUES (?,?,?,?,?,?,?,?,?)',
                      (issue_id,current['id'],'incoming-difference',field,severity,message,fingerprint([before,after]),'open',field_fingerprint(current,field)))
         conn.execute("UPDATE quality_issues SET state='open',evidence=NULL,resolved_at=NULL WHERE issue_id=? AND state='superseded'",(issue_id,))
@@ -313,10 +356,9 @@ def preview_bulk_verification(store, asset_ids):
         raise ValueError('Select distinct asset IDs explicitly')
     with closing(sqlite3.connect(store.db_path)) as conn,conn:
         revision=conn.execute('SELECT value FROM version_clock WHERE id=1').fetchone()[0]
-        assets=read_assets(conn)
+        assets,issues=_scan(conn,date.today().strftime('%Y-%m'))
         by_id={asset['id']:asset for asset in assets}
         if any(asset_id not in by_id for asset_id in asset_ids):raise ValueError('A selected asset no longer exists')
-        _,issues=_scan(conn,date.today().strftime('%Y-%m'))
         blockers={}
         for issue in issues:
             if issue['severity']=='blocking' and issue['state']=='open':
@@ -351,7 +393,7 @@ def apply_bulk_verification(store,preview_id,expected_revision,evidence):
         preview=json.loads(row[0])
         if preview.get('kind')!='verification' or preview['revision']!=expected_revision:raise ValueError('Bulk verification preview is stale')
         selected=preview['assets']
-        current={asset['id']:asset for asset in read_assets(conn)}
+        current={asset['id']:asset for asset in read_assets(conn,[item['id'] for item in selected])}
         if any(item['id'] not in current or current[item['id']]['version']!=item['version'] for item in selected):
             raise ValueError('A selected asset changed. Review a new preview.')
         checked_at=datetime.now(timezone.utc).isoformat()
@@ -363,9 +405,8 @@ def apply_bulk_verification(store,preview_id,expected_revision,evidence):
             if fields!=required_fields(asset) or any(field['value']!=values.get(field['field']) for field in item['required_fields']):
                 raise ValueError('Required fields changed. Review a new preview.')
             revision=next_revision(conn)
-            for field in fields:
-                conn.execute('INSERT INTO field_verifications(asset_id,field,fingerprint,evidence,actor,verified_at,rules_version,revision) VALUES (?,?,?,?,?,?,?,?)',
-                    (item['id'],field,field_fingerprint(asset,field),evidence.strip(),'Owner',checked_at,RULES_VERSION,revision))
+            conn.executemany('INSERT INTO field_verifications(asset_id,field,fingerprint,evidence,actor,verified_at,rules_version,revision) VALUES (?,?,?,?,?,?,?,?)',
+                    ((item['id'],field,_value_fingerprint(asset,field,values.get(field)),evidence.strip(),'Owner',checked_at,RULES_VERSION,revision) for field in fields))
             conn.execute('UPDATE assets SET version=? WHERE id=?',(revision,item['id']))
             record_event(conn,item['id'],None,{'fields':fields,'evidence':evidence.strip()},'verification',revision)
             verified_field_count+=len(fields)
@@ -393,7 +434,7 @@ def preview_bulk_correction(store, asset_ids, operation):
     if operation['operation']=='set' and not isinstance(operation.get('value'),str):raise ValueError('Enter a text value')
     with closing(sqlite3.connect(store.db_path)) as conn,conn:
         revision=conn.execute('SELECT value FROM version_clock WHERE id=1').fetchone()[0]
-        by_id={a['id']:a for a in read_assets(conn)}
+        by_id={a['id']:a for a in read_assets(conn,asset_ids)}
         if any(asset_id not in by_id for asset_id in asset_ids):raise ValueError('Selected asset no longer exists')
         changes=[]
         for asset_id in asset_ids:

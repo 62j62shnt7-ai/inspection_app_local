@@ -16,6 +16,7 @@ from .store import serialized
 from .legacy import inspect_workbook, read_legacy
 from .import_identity import DECISION_SHEET, identities, match_legacy, validate_decisions
 from .import_preflight import first_import_preflight
+from .scope import OWNER_SCOPE_KEY, scope_protection, effective_scope
 
 TABLES = ('Assets', 'Inspection Plan', 'Technical Details', 'Notes & Actions', 'Review Items', 'Source Cells', 'Field Map')
 
@@ -73,7 +74,7 @@ def preview_import(store, path, selected_sheets=None):
     info = inspect_workbook(path)
     metadata = {'format': 'cleaned', 'partial': False, 'warnings': []}
     if info['format'] == 'legacy':
-        data, metadata = read_legacy(path, selected_sheets)
+        data, metadata = read_legacy(path, selected_sheets, workbook_info=info)
         raw_data = deepcopy(data)
         errors, review = match_legacy(store, data)
         metadata.update(review)
@@ -103,6 +104,7 @@ def _stage_preview(store, data, metadata, errors, digest, raw_data=None, resolut
     inspection_ids = set()
     inspection_types = set()
     for row in data['Inspection Plan']:
+        row.pop(OWNER_SCOPE_KEY, None)  # Owner decisions are local, not assertions supplied by an import.
         if row.get('asset_id') not in existing:
             errors.append('Inspection references an unknown asset')
         if not row.get('inspection_id') or row['inspection_id'] in inspection_ids:
@@ -112,7 +114,7 @@ def _stage_preview(store, data, metadata, errors, digest, raw_data=None, resolut
         if identity in inspection_types:
             errors.append('Duplicate inspection type for an asset')
         inspection_types.add(identity)
-        if row.get('inspection_type') not in ('OSI', 'Internal') or row.get('applicable') not in ('Yes', 'No'):
+        if row.get('inspection_type') not in ('OSI', 'Internal') or row.get('applicable') not in ('Yes', 'No', 'Review'):
             errors.append('Invalid inspection type or applicability')
         for field in ('last_inspection_month', 'next_inspection_month'):
             try: validate_month(row.get(field))
@@ -121,9 +123,19 @@ def _stage_preview(store, data, metadata, errors, digest, raw_data=None, resolut
         if any(row.get('asset_id') and row.get('asset_id') not in existing for row in data[name]):
             errors.append(name + ' references an unknown asset')
     with closing(sqlite3.connect(store.db_path)) as conn, conn:
-        old_rows = {r[0]: r for r in conn.execute('SELECT id,name,family,details FROM assets')}
-        old_ids = set(old_rows)
-        baselines={asset_id:payloads.loads(raw) for asset_id,raw in conn.execute('SELECT asset_id,contents FROM source_baselines')}
+        # Preview does not compare retained raw evidence here. Avoid decoding a second
+        # complete copy of every source cell along with the archived workbook/baselines.
+        old_rows = {}
+        old_ids = set()
+        baselines={asset_id:payloads.loads(raw) for asset_id,raw in conn.execute('SELECT asset_id,contents FROM source_baselines') if asset_id in existing}
+        verified_scopes={(aid,field):fp for aid,field,fp in conn.execute(
+            "SELECT asset_id,field,fingerprint FROM field_verifications WHERE active=1 AND field IN ('inspections.OSI.applicable','inspections.Internal.applicable') ORDER BY verification_id")}
+        for aid,name,family,contents in conn.execute("SELECT id,name,family,json_remove(details,'$.source_cells') FROM assets"):
+            old_ids.add(aid)
+            if aid not in existing: continue
+            details = json.loads(contents)
+            effective_scope(conn, {'id':aid, 'name':name, 'family':family, **details}, baselines.get(aid,{}))
+            old_rows[aid] = (name, family, details)
     incoming_inspections = defaultdict(dict)
     for row in data['Inspection Plan']:
         incoming_inspections[row.get('asset_id')][row.get('inspection_type')] = row
@@ -138,17 +150,26 @@ def _stage_preview(store, data, metadata, errors, digest, raw_data=None, resolut
         if asset_id not in old_rows:
             comparison.append({'id': asset_id, 'name': asset.get('asset_description') or '(unnamed asset)', 'status': 'new', 'changes': []})
             continue
-        _, name, family, raw = old_rows[asset_id]
-        details = json.loads(raw)
+        name, family, details = old_rows[asset_id]
         pairs = [('Asset name', name, asset.get('asset_description') or '(unnamed asset)'), ('Family', family, asset.get('asset_family') or 'Unknown')]
         baseline=baselines.get(asset_id,{})
         baseline_values={'Asset name':baseline.get('asset_description'),'Family':baseline.get('asset_family')}
         baseline_inspections={row.get('inspection_type'):row for row in baseline.get('inspections',[])}
         old_inspections = {row.get('inspection_type'): row for row in details.get('inspections', [])}
+        scope_effects = {}
         for kind in ('OSI', 'Internal'):
             before, after = old_inspections.get(kind, {}), incoming_inspections[asset_id].get(kind, {})
+            if before and after:
+                protection = scope_protection(before, baseline_inspections.get(kind), after.get('applicable'))
+                if protection: scope_effects[kind+' Applicable'] = protection
+                path = f'inspections.{kind}.applicable'
+                if (asset_id,path) in verified_scopes and before.get('applicable') != after.get('applicable'):
+                    from .quality import field_fingerprint
+                    if field_fingerprint({'name':name,'family':family,**details},path) == verified_scopes[(asset_id,path)]:
+                        scope_effects[kind+' Applicable'] = {'disposition':'keep_verified','review':True,
+                            'explanation':'Retain the verified master scope and flag the incoming difference for review.'}
             fields=[('Applicable','applicable'),('Last month','last_inspection_month'),('Next month','next_inspection_month')]
-            fields.extend((key.replace('_',' ').capitalize(),key) for key in sorted(set(before)|set(after)) if key not in ('applicable','last_inspection_month','next_inspection_month','inspection_id','asset_id','inspection_type'))
+            fields.extend((key.replace('_',' ').capitalize(),key) for key in sorted(set(before)|set(after)) if key not in (OWNER_SCOPE_KEY,'applicable','last_inspection_month','next_inspection_month','inspection_id','asset_id','inspection_type'))
             for label,key in fields:
                 label=kind+' '+label
                 pairs.append((label,before.get(key),after.get(key)))
@@ -168,6 +189,9 @@ def _stage_preview(store, data, metadata, errors, digest, raw_data=None, resolut
             baseline_values[label]=json.dumps(previous,ensure_ascii=False,sort_keys=True,default=str) if isinstance(previous,(dict,list)) else previous
             pairs.append((label,before,after))
         changes = [{'field': label, 'current': str(old or ''), 'incoming': str(new or ''),'previous_source':str(baseline_values[label] or '') if baseline and label in baseline_values else None} for label, old, new in pairs if (old or '') != (new or '')]
+        for change in changes:
+            if change['field'] in scope_effects:
+                change.update(scope_effects[change['field']])
         comparison.append({'id': asset_id, 'name': name, 'status': 'changed' if changes else 'matching', 'changes': changes})
     if not old_ids and metadata.get('format')=='legacy':
         metadata['first_import_audit'] = first_import_preflight(data, metadata, raw_data)
@@ -213,7 +237,7 @@ def resolve_import(store, token, resolutions):
 
 
 @serialized
-def apply_import(store, token, mode='merge', acknowledge_coverage=False):
+def apply_import(store, token, mode='merge', acknowledge_coverage=False, *, progress=None):
     if mode not in ('merge', 'replace'): raise ValueError('Invalid import mode')
     staged = load_batch(store, token)
     if not staged or staged['errors'] or staged['revision'] != _revision(store):
@@ -230,7 +254,9 @@ def apply_import(store, token, mode='merge', acknowledge_coverage=False):
         for row in data[sheet]: grouped[row.get('asset_id')].append(row)
         children[key] = grouped
     from .recovery import automatic_backup
+    if progress: progress('Saving the pre-import safety backup')
     backup = automatic_backup(store, force=True)['local_path']
+    if progress: progress('Safety backup saved; applying the reviewed records')
     with closing(sqlite3.connect(store.db_path)) as conn, conn:
         conn.execute('BEGIN IMMEDIATE')
         rows = conn.execute('SELECT id,name,family,version,details FROM assets ORDER BY id').fetchall()
@@ -250,6 +276,8 @@ def apply_import(store, token, mode='merge', acknowledge_coverage=False):
         for asset in data['Assets']:
             asset_id = asset['asset_id']
             old = conn.execute('SELECT name,family,details FROM assets WHERE id=?', (asset_id,)).fetchone()
+            previous = conn.execute('SELECT contents FROM source_baselines WHERE asset_id=?', (asset_id,)).fetchone() if old else None
+            previous_source = payloads.loads(previous[0]) if previous else {}
             source_view={**asset,**{key:rows.get(asset_id,[]) for key,rows in children.items() if key!='source_cells'}}
             conn.execute('INSERT OR REPLACE INTO source_baselines VALUES (?,?)',(asset_id,payloads.dumps(source_view,default=str,ensure_ascii=False)))
             details = {k:v for k,v in asset.items() if k not in ('asset_id','asset_description','asset_family')}
@@ -257,6 +285,7 @@ def apply_import(store, token, mode='merge', acknowledge_coverage=False):
             name = asset.get('asset_description') or '(unnamed asset)'
             family = asset.get('asset_family') or 'Unknown'
             if old:
+                details['inspections'] = deepcopy(details.get('inspections', []))
                 old_details=json.loads(old[2])
                 for key,identifier in [('inspections','inspection_type'),('notes','note_id'),('technical_details','field_id'),('review_items','review_id')]:
                     existing_keys={r.get(identifier) for r in details.get(key,[]) if r.get(identifier)}
@@ -264,7 +293,8 @@ def apply_import(store, token, mode='merge', acknowledge_coverage=False):
                         if (retained.get(identifier) and retained[identifier] not in existing_keys) or (not retained.get(identifier) and retained not in details.get(key,[])):
                             details.setdefault(key,[]).append(retained)
                 from .quality import protect_verified_fields
-                protected = protect_verified_fields(conn, {'id':asset_id,'name':old[0],'family':old[1],**json.loads(old[2])}, {'id':asset_id,'name':name,'family':family,**details})
+                current = effective_scope(conn, {'id':asset_id,'name':old[0],'family':old[1],**old_details}, previous_source)
+                protected = protect_verified_fields(conn, current, {'id':asset_id,'name':name,'family':family,**details}, previous_source)
                 name, family = protected.pop('name'), protected.pop('family')
                 protected.pop('id',None)
                 details = protected
@@ -272,18 +302,18 @@ def apply_import(store, token, mode='merge', acknowledge_coverage=False):
             revision = next_revision(conn)
             record_event(conn, asset_id, {'name': old[0], 'family': old[1], **json.loads(old[2])} if old else None, {'name': name, 'family': family, **details}, 'import', revision)
             conn.execute('INSERT INTO assets (id,name,family,version,details) VALUES (?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,family=excluded.family,version=excluded.version,details=excluded.details', (asset_id,name,family,revision,json.dumps(details,default=str,ensure_ascii=False)))
+        incoming_ids = {a['asset_id'] for a in data['Assets']}
+        selected_tabs = set(staged.get('included_sheets', []))
         for sheet in ('Field Map','Source Cells','Review Items') + ((DECISION_SHEET,) if DECISION_SHEET in data else ()):
             prior = conn.execute('SELECT contents FROM import_reference WHERE name=?', (sheet,)).fetchone()
             previous = payloads.loads(prior[0]) if prior else []
             if staged.get('format') == 'legacy':
                 # Replace unassigned evidence only for selected tabs; excluded
                 # tabs and evidence belonging to retained assets stay intact.
-                selected = set(staged['included_sheets'])
-                incoming_ids = {a['asset_id'] for a in data['Assets']}
-                previous = [r for r in previous if not (r.get('source_sheet') in selected and (sheet == 'Field Map' or (sheet != DECISION_SHEET and (not r.get('asset_id') or r.get('asset_id') in incoming_ids))))]
+                previous = [r for r in previous if not (r.get('source_sheet') in selected_tabs and (sheet == 'Field Map' or (sheet != DECISION_SHEET and (not r.get('asset_id') or r.get('asset_id') in incoming_ids))))]
             if sheet in ('Source Cells', 'Review Items'):
                 # Replace evidence only for IDs explicitly in the import; keep other records.
-                previous = [row for row in previous if row.get('asset_id') not in {a['asset_id'] for a in data['Assets']}]
+                previous = [row for row in previous if row.get('asset_id') not in incoming_ids]
             if sheet == DECISION_SHEET:
                 incoming_keys = {r['row_key'] for r in data[sheet]}
                 previous = [r for r in previous if r['row_key'] not in incoming_keys]

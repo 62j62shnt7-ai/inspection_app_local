@@ -6,27 +6,41 @@ The [2 November full app review](docs/app-review-2026-11-02.md) found nine open 
 
 Use the **Light mode / Dark mode** control in the header to switch themes from any screen. The choice is remembered in this browser; **Data & backups → Appearance** also lets you follow the system preference.
 
-## macOS
+## Start on Windows (offline test ZIP)
 
-Extract the complete folder somewhere writable. Double-click `Start Inspection App.command`. The app uses its own Python and opens a browser on the local computer. Leave its terminal window open while using the app; close it to stop the app. If macOS blocks the downloaded file, use your organization's approved application procedure.
+Extract **the entire ZIP** to a new writable local folder and double-click `Start Inspection App.bat`. Leave its console open while using the app in Edge, Chrome or Firefox. The Windows x64 ZIP includes Python and the spreadsheet libraries; it does not need Internet access, a separate Python installation or admin rights. A Git checkout without that runtime uses the launcher's checksum-verified first-run download instead.
 
-On first use, open **Data & backups**, choose `reference/Master_Inspection_Plan_Cleaned_Draft.xlsx`, preview the counts, then import. The application stores its database and backups under `data/`. Keep that folder when updating app files. The app is local to this computer and does not share changes with other people.
+The app starts empty. In **Data & backups**, choose **your own copy** of the master workbook, preview the selected tabs and counts, then import. No reference workbook, database or backups are distributed. Local records and backups are under `data/` on this computer. For a test, do not point the app at your operational database. For a real upgrade, close the old app, make a separate backup, extract into a new folder and copy the existing `data/` folder into it; never overwrite your only copy.
 
-## Windows
-
-Extract the complete folder to a writable location and double-click `Start Inspection App.bat`. If its local runtime is missing, the launcher downloads the official Python 3.14.10 64-bit embeddable ZIP, verifies its SHA-256 checksum, and places Python plus the app's verified spreadsheet wheels inside the app folder. It does not run a Python installer, change the system Python, or require administrator rights. First setup needs network access to python.org and files.pythonhosted.org; later starts reuse the local runtime, and prebuilt Windows ZIP packages can start offline. Import the workbook in `reference/` on first use. Use Edge, Chrome, or Firefox; Internet Explorer is not supported. Native Windows execution still needs verification.
-
-If you already have a database from an earlier version, **keep your existing `data/` folder**. Replace only the application files and runtime; do not overwrite that folder. Make a separate backup before updating.
-
-To update from the Windows ZIP: close the app, extract the ZIP to a new writable folder, then copy your existing `data/` folder into it. Start the app from the new folder. The ZIP contains no database or backups.
-
-The Windows package also includes the Python regression tests. From Command Prompt in the extracted app folder, run:
+From Command Prompt in the extracted app folder, the synthetic regression tests run against temporary databases (not your master):
 
 ```bat
-runtime\windows\python.exe -X utf8 -m unittest discover -s tests -v
+runtime\windows\python.exe -B -X utf8 -m unittest discover -s tests -v
 ```
 
-These tests use temporary databases and do not alter your `data/` folder.
+Import actions report progress and errors in the console, including whether a request reached the server and whether the safety backup finished. For Python tracebacks on unexpected import errors, run `"Start Inspection App.bat" --verbose` from Command Prompt.
+
+## Source checkout / macOS
+
+A Git checkout contains neither a bundled macOS runtime nor a workbook. With Python 3.11 or 3.14 installed:
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements-windows.txt
+.venv/bin/python app.py
+```
+
+Only a separately bundled macOS distribution can use `Start Inspection App.command`. On first use, import your own workbook in **Data & backups** as above.
+
+## Build a Windows test ZIP
+
+From the checkout, obtain the official `python-3.14.10-embed-amd64.zip` and the two pinned universal wheels listed in `tools/bootstrap_windows.ps1`. Put them in a downloads folder outside the repo. The packager verifies all three SHA-256 hashes. Example (one command; use new paths for each release):
+
+```sh
+python3 tools/package_windows.py --runtime-zip /path/to/downloads/python-3.14.10-embed-amd64.zip --wheel-dir /path/to/downloads --output /path/to/new-stage --zip /path/to/new-release.zip
+```
+
+Alternatively, install `requirements-windows.txt` in a clean virtual environment and omit `--wheel-dir` to use the installed pinned libraries. Neither build route needs an existing app runtime or a reference folder. Only listed app files, regression tests, and runtime dependencies are packaged. The release ZIP has a companion `.sha256` checksum. A successfully built package still requires an actual Windows launch and import test on the target PC.
 
 ## Backups and imports
 
@@ -40,7 +54,7 @@ If the preview finds duplicate identities or conflicting matches, use **Resolve 
 
 Decisions are saved only when the import succeeds. They are reused for unchanged source rows while the existing target remains compatible; changed or moved rows require review again. Full exports preserve saved decisions in an optional **Import Decisions** sheet. Older cleaned workbooks without this sheet remain supported. Choosing a new file or changing selected tabs clears un-applied decisions; nothing is written to the source Excel file.
 
-Automatic local backups run before the first edit each day and before imports, bulk corrections, consolidation, clear and restore. They are kept in `data/backups/`. New automatic database backups use `.db.gz`: each complete copy is compacted and gzip-compressed without deleting records, verification evidence, snapshots or history. Compaction runs on the backup copy, never the live database. Existing `.db` backups remain listed and restorable alongside compressed backups; uploaded backups are detected by their contents. Damaged compressed backups are rejected before replacement. Compressed database restores have a 1 GiB expanded-size limit; larger generated database copies stay in compact `.db` format so they remain restorable. Existing backup files are not converted or removed. In **Data & backups → Saved backups**, select individual backups (or Select all) and choose **Delete selected backups** to remove obsolete local restore points; the confirmation names the files. This does not delete recovery packages, snapshots, source archives, or the active database. The launcher initially configures `data/recovery-copies/` for automatic recovery-package copies, unless you have already chosen another folder. Change the destination and test it under **Data & backups**. Copies on this computer do not protect against loss of the computer; use another drive for that. Failed copies produce a visible warning while preserving the last completed copy. To restore, use the saved-backup selector or upload a full recovery package. A safety backup is created before replacement.
+Automatic local backups run before the first edit each day and before imports, bulk corrections, consolidation, clear and restore. They are kept in `data/backups/`. New automatic database backups use `.db.gz`: each complete copy is compacted and gzip-compressed without deleting records, verification evidence, snapshots or history. Compaction runs on the backup copy, never the live database. Existing `.db` backups remain listed and restorable alongside compressed backups; uploaded backups are detected by their contents. Damaged compressed backups are rejected before replacement. Compressed database restores have a 1 GiB expanded-size limit; larger generated database copies stay in compact `.db` format so they remain restorable. Legacy or unclassified backups, manual backups and safety copies made before changes or restores are never pruned automatically. Once a new routine copy has been written and verified, retention keeps the newest routine copy per day for today and the preceding six days, plus the newest copy in each of the four preceding seven-day windows (normally at most 11 per location). Data & backups warns if cleanup is incomplete. In **Data & backups → Saved backups**, select individual backups (or Select all) and choose **Delete selected backups** to remove obsolete local restore points; the confirmation names the files. This does not delete recovery packages, snapshots, source archives, or the active database. The launcher initially configures `data/recovery-copies/` for automatic recovery-package copies, unless you have already chosen another folder. Change the destination and test it under **Data & backups**. Copies on this computer do not protect against loss of the computer; use another drive for that. Failed copies produce a visible warning while preserving the last completed copy. To restore, use the saved-backup selector or upload a full recovery package. A safety backup is created before replacement.
 
 The active database now uses schema 11 and lossless zlib compression for large import payloads, correction-history records, source baselines and retained import references. Original JSON bytes, identities and history are preserved; asset records and workbook formats stay unchanged. Older plain-JSON databases and backups remain supported and are migrated with a safety backup. Compressed databases and new backups require this updated app; older app versions reject schema 11. Corrupt compressed payloads are rejected during backup/recovery validation. Startup compression can free reusable SQLite pages without immediately shrinking the file; explicit offline maintenance compacts a verified candidate and retains an independent original.
 

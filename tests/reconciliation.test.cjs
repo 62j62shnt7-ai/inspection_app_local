@@ -242,7 +242,8 @@ test('downloaded review CSV keeps multiline selected remarks and escapes formula
  const row={row:2,description:'=SUM(A1)',confirmed:true,changes:{remark:'Manual, "note"\nsecond line'},candidates:[]};
  const ctx=reconVM({reconRows:[row],$:s=>nodes[s],reconAsset:()=>null,reconDue:()=>'',reconStatus:()=> 'confirmed',reconLabel:x=>x,Blob,URL:{createObjectURL:b=>{downloaded=b;return 'blob:test'},revokeObjectURL(){}},el:()=>({click(){clicked=true}}),setTimeout(){}});
  vm.runInContext(fn('reconciliationExportRows'),ctx);
- vm.runInContext(source.slice(source.indexOf("$('#recon-export').onclick="),source.indexOf('\n\nfunction completeReconUpdates')),ctx);
+ const handlerStart=source.indexOf("$('#recon-export').onclick=");
+ vm.runInContext(source.slice(handlerStart,source.indexOf('\n',handlerStart)),ctx);
  nodes['#recon-export'].onclick();assert.equal(clicked,true);const csv=await downloaded.text();
  assert.ok(csv.includes('"Selected remark"'));assert.ok(csv.includes('"Manual, ""note""\nsecond line"'));assert.ok(csv.includes('"\'=SUM(A1)"'));
 });

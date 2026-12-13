@@ -4,11 +4,25 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 
-from inspection_app.register import browser_summary, query_register, read_browser_remarks, read_summaries
+from inspection_app.register import browser_summary, matches_summary, query_register, read_browser_remarks, read_summaries
 from inspection_app.store import Store
 
 
 class BrowserOverviewTests(unittest.TestCase):
+    def test_inspection_review_filter_excludes_asset_only_issues(self):
+        filters = {'due': 'inspectionReview', 'current': '2026-12'}
+        asset = {'quality_status': 'Needs checking'}
+        self.assertFalse(matches_summary(asset, filters))
+        for applicable, status, expected in [
+            ('Review', '', True),
+            ('Yes', 'Review', True),
+            ('Yes', 'Passed checks', False),
+            ('No', 'Review', False),
+        ]:
+            with self.subTest(applicable=applicable, status=status):
+                asset['inspections'] = [{'applicable': applicable, 'review_status': status}]
+                self.assertEqual(matches_summary(asset, filters), expected)
+
     def test_overview_excludes_evidence_payload_but_preserves_schedule_and_separately_reads_remarks(self):
         with tempfile.TemporaryDirectory() as directory:
             store = Store(Path(directory) / 'db.sqlite')

@@ -154,7 +154,7 @@ def create_server(store, port=0, *, diagnostics=None, verbose=False):
                 if path in ('/', '/index.html'):
                     html = (STATIC / 'index.html').read_text(encoding='utf-8').replace('__APP_TOKEN__',token).replace('__DATA_EPOCH__',data_epoch(store))
                     return self.respond(200,html.encode(),'text/html; charset=utf-8')
-                if path in ('/app.js','/style.css','/reconciliation.js','/quality.js','/cleanup.js','/excel.js'):
+                if path in ('/app.js','/style.css','/reconciliation.js','/quality.js','/cleanup.js','/excel.js','/workspace.js'):
                     return self.respond(200,(STATIC/path[1:]).read_bytes(),'text/javascript; charset=utf-8' if path.endswith('.js') else 'text/css; charset=utf-8')
                 if path.startswith('/api/excel/reconciled/'):
                     download_id=path.removeprefix('/api/excel/reconciled/')

@@ -105,6 +105,10 @@ def matches_summary(asset,filters):
     validate_month(now);validate_month(end)
     if due_filter=='attention' and asset.get('asset_review_reasons'):return True
     for inspection in asset.get('inspections',[]):
+        if due_filter=='inspectionReview' and (
+            inspection.get('applicable')=='Review' or
+            (inspection.get('applicable')=='Yes' and inspection.get('review_status')=='Review')
+        ):return True
         if due_filter=='attention' and inspection.get('applicable')=='Review':return True
         if inspection.get('applicable')!='Yes':continue
         due=inspection.get('next_inspection_month')
@@ -139,6 +143,15 @@ def query_register(store,filters):
     with closing(sqlite3.connect(store.db_path)) as conn:
         rows=[a for a in read_summaries(conn) if matches_summary(a,filters)]
         revision=conn.execute('SELECT value FROM version_clock WHERE id=1').fetchone()[0]
+    sort=filters.get('sort')
+    if sort:
+        if sort not in ('name','tag_original','source_sheet','service_status_original'):
+            raise ValueError('Invalid register sort')
+        rows.sort(
+            key=lambda asset:natural_key(str(asset.get(sort) or
+                (asset.get('asset_number_original') if sort=='tag_original' else '') or '')),
+            reverse=filters.get('descending') is True,
+        )
     group=filters.get('group')
     if group:
         if group not in ('source_sheet','plant','field','pack_original','location_from'):raise ValueError('Invalid register grouping')

@@ -454,3 +454,44 @@ html,body{max-width:100%;overflow-x:clip}
 
 :root[data-theme=light] .queue-panel>p{color:#415869}
 :root:not([data-theme=light]) .queue-panel>p{color:#b9cbd9}
+.workspace-controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-block:8px}
+.workspace-controls input[type=search]{width:clamp(120px,18vw,240px)}
+.workspace-controls button[aria-pressed=true]{outline:2px solid currentColor;outline-offset:-3px}
+.register-display{margin-block:8px}
+.register-display label{display:inline-flex;align-items:center;gap:5px;margin-right:12px}
+#assets .heading{margin-bottom:12px}
+#assets .asset-name{font-family:inherit;font-size:14px}
+#assets td{padding-block:9px}
+#assets .compact-rows td{padding-block:4px}
+#assets .compact-rows .asset-context{display:none}
+.table-sort{background:transparent;color:inherit;padding:2px;border:0;font:inherit}
+[aria-sort=ascending] .table-sort::after{content:' ↑'}
+[aria-sort=descending] .table-sort::after{content:' ↓'}
+.hide-column-3 tr:not(.asset-group)>:nth-child(3),.hide-column-4 tr:not(.asset-group)>:nth-child(4),.hide-column-5 tr:not(.asset-group)>:nth-child(5),.hide-column-6 tr:not(.asset-group)>:nth-child(6),.hide-column-7 tr:not(.asset-group)>:nth-child(7){display:none}
+.dashboard-summary .card{text-align:left;min-height:90px;padding-block:10px}
+.queue-grid:not(:has(.queue-panel:not([hidden]))){display:none}
+#aging-panel,#monthly-workload{margin-block:20px}
+@media(min-width:901px){
+ .app-shell.compact-rail{grid-template-columns:150px minmax(0,1fr)}
+ .compact-rail .rail-local,.compact-rail .brand small,.compact-rail .rail-section-label,.compact-rail .brand-mark{display:none}
+ .compact-rail .app-rail{width:auto;padding-inline:8px}
+}
+@media(max-width:900px){.sidebar-toggle{display:none}}
+.workload-month{display:grid;grid-template-columns:6em minmax(5em,22em) 3em;align-items:center;gap:10px;margin-block:5px}
+.workload-month meter{width:100%}
+.latest-backup{font-size:12px}
+#dashboard [hidden],#import [hidden]{display:none!important}
+header.topbar{gap:12px;flex-wrap:wrap}
+.topbar-context{display:none}
+.topbar-actions{margin-inline-start:auto}
+header.topbar .workspace-controls{flex:1;margin-block:0}
+header.topbar .workspace-controls input{min-width:0}
+.dashboard-work .queue-panel .backup-row p{font-size:14px}
+@media(max-width:600px){
+ header.topbar .workspace-controls{flex-basis:100%}
+ header.topbar .workspace-controls input{flex:1;width:auto}
+ .latest-backup{font-size:11px}
+}
+#assets .asset-context,.dashboard-summary-heading>span,.dashboard-work>.section-heading>span{color:var(--muted);font-size:12px}
+.dashboard-summary .card strong{color:var(--ink)}
+#assets .table-sort:hover{text-decoration:underline}

@@ -32,7 +32,7 @@ mutations.py payloads.py quality.py reconciliation.py recovery.py register.py se
 store.py validation.py
 """.split())
 SOURCES += tuple('static/' + name for name in """
-app.js cleanup.js excel.js index.html quality.js reconciliation.js style.css
+app.js cleanup.js excel.js index.html quality.js reconciliation.js style.css workspace.js
 """.split())
 SOURCES += tuple('tests/' + name for name in """
 cleanup.test.cjs excel.test.cjs frontend.test.cjs quality.test.cjs reconciliation.test.cjs

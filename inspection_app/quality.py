@@ -340,8 +340,9 @@ def publish_snapshot(store, expected_revision, name):
         if conn.execute('SELECT value FROM version_clock WHERE id=1').fetchone()[0]!=expected_revision:
             raise ValueError('Master changed. Assess readiness again.')
         assets=read_assets(conn)
+        eligible_ids=set(report['eligible'])
         manifest={**report,'snapshot_id':str(uuid.uuid4()),'name':name.strip(),'created_at':datetime.now(timezone.utc).isoformat(),
-                  'assets':[a for a in assets if a['id'] in set(report['eligible'])],
+                  'assets':[a for a in assets if a['id'] in eligible_ids],
                   'exceptions':[dict(zip(('issue_id','asset_id','rule_id','evidence'),row)) for row in conn.execute("SELECT issue_id,asset_id,rule_id,evidence FROM quality_issues WHERE state='accepted_exception'")],
                   'source_batches':[{'token':t,'digest':d} for t,d in conn.execute("SELECT token,digest FROM import_batches WHERE state='committed'")]}
         conn.execute('INSERT INTO master_snapshots(snapshot_id,contents) VALUES (?,?)',(manifest['snapshot_id'],json.dumps(manifest,ensure_ascii=False)))
@@ -693,13 +694,46 @@ def query_quality(store,filters):
                 for field,original in (('last_inspection_month','last_original'),('next_inspection_month','next_original')):
                     for key,mode in (('year_only','year_only_january'),('month_year','month_year')):
                         if _source_date_month(inspection,field,original,mode):date_review_counts[key]+=1
-    query=str(filters.get('search') or '').casefold();severity=filters.get('severity')
-    issues=[i for i in quality['issues'] if i['state']=='open' and (not severity or i['severity']==severity) and (not query or query in ' '.join(str(i.get(k) or '') for k in ('asset_id','field','message')).casefold())]
-    total=len(issues);excluded_count=len(readiness['excluded'])
-    pages=max(1,(max(total,excluded_count)+size-1)//size);page=min(page,pages);start=(page-1)*size
+    query=str(filters.get('search') or '').strip().casefold()
+    terms=re.findall(r'[^\W_]+',query) or ([query] if query else [])
+    severity=filters.get('severity')
+    identities={}
+    if query:
+        for asset in assets:
+            identities[asset['id']]=' '.join(str(asset.get(field) or '') for field in
+                ('name','tag_original','asset_number_original','source_sheet','location_from')).casefold()
+
+    def matches(issue):
+        if issue['state']!='open' or (severity and issue['severity']!=severity):
+            return False
+        if not query or query in issue['asset_id'].casefold():
+            return True
+        text=' '.join((identities[issue['asset_id']],issue['field'].casefold(),issue['message'].casefold()))
+        return all(term in text for term in terms)
+
+    issues=[i for i in quality['issues'] if matches(i)]
+    total=len(issues)
+    pages=max(1,(total+size-1)//size)
+    excluded_count=len(readiness['excluded'])
+    excluded_pages=max(1,(excluded_count+size-1)//size)
+    # Older clients use one set of controls for both lists.
+    if 'excluded_page' not in filters:
+        pages=max(pages,excluded_pages)
+    page=min(page,pages)
+    try:
+        excluded_page=min(excluded_pages,max(1,int(filters.get('excluded_page',page))))
+    except (ValueError,TypeError):
+        raise ValueError('Invalid exclusion page') from None
+    start=(page-1)*size
+    offset=(excluded_page-1)*size
+    readiness.update(excluded=readiness['excluded'][offset:offset+size],excluded_count=excluded_count,
+                     eligible_count=len(readiness['eligible']),excluded_page=excluded_page,excluded_pages=excluded_pages)
+    if filters.get('compact') is True:
+        # Only the paginated lists and master counts are needed in the workbench.
+        readiness.pop('eligible')
+        readiness.pop('warnings')
     return {'quality':{**quality,'issues':issues[start:start+size],'filtered_issue_count':total},
-            'readiness':{**readiness,'excluded':readiness['excluded'][start:start+size],'excluded_count':excluded_count,'eligible_count':len(readiness['eligible'])},
-            'page':page,'pages':pages,'size':size,'date_review_counts':date_review_counts}
+            'readiness':readiness,'page':page,'pages':pages,'size':size,'date_review_counts':date_review_counts}
 
 
 @serialized

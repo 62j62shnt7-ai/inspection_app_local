@@ -568,7 +568,7 @@ def _read(path):
         with zipfile.ZipFile(path) as z:
             if sum(i.file_size for i in z.infolist())>512*1024*1024:raise ValueError('Workbook exceeds expanded size limit')
         with open(path,'rb') as stream:book=load_workbook(stream,data_only=False)
-    except (OSError,zipfile.BadZipFile,KeyError) as exc:raise ValueError('Invalid Excel workbook') from exc
+    except (OSError,zipfile.BadZipFile,KeyError) as exc:raise ValueError('Invalid Excel workbook. Check that it opens in Excel and save a new .xlsx copy.') from exc
     try:
         if SYSTEM not in book or SNAPSHOT not in book:raise ValueError('Only a Full Editable Database Workbook supports synchronization or recovery. Reports are read-only snapshots.')
         meta=dict(book[SYSTEM].iter_rows(values_only=True))

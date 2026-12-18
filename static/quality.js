@@ -4,15 +4,99 @@ function batchVerificationValue(value){if(value&&typeof value==='object'){return
 /* Explicit verification and quality review. Draft choices never change the master. */
 function checkedVerificationFields(inputs){return Array.from(inputs).filter(i=>i.checked).map(i=>i.value)}
 let qualityState=null;
-let qualityPage=1,qualityGeneration=0;
+let qualityPage=1,excludedPage=1,qualityGeneration=0,qualitySearchTimer=null;
 let bulkVerificationPreview=null,bulkVerificationPage=1,bulkVerificationSearch='';
 const bulkVerificationPageSize=25;
-async function openSelectedVerification(){const asset_ids=Array.from(selectedAssets);if(!asset_ids.length){message('Select assets in the register first.',true);return}try{bulkVerificationPreview=await api('/api/verification/bulk/preview',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({asset_ids})});bulkVerificationPage=1;bulkVerificationSearch='';$('#batch-verification-search').value='';$('#batch-verification-evidence').value='';$('#batch-verification-confirm').checked=false;$('#batch-verification-error').textContent='';renderBulkVerificationPreview();$('#batch-verification-dialog').showModal()}catch(error){message(error.message,true)}}
+let bulkVerificationLoading=false,bulkVerificationSaving=false;
+async function openSelectedVerification(){
+ if(bulkVerificationLoading||bulkVerificationSaving)return;
+ const asset_ids=Array.from(selectedAssets);
+ if(!asset_ids.length){message('Select assets in the register first.',true);return}
+ const button=$('#verify-selected'),label=button.textContent;
+ bulkVerificationLoading=true;
+ button.disabled=true;button.ariaBusy='true';button.textContent='Loading preview…';
+ try{
+  const preview=await api('/api/verification/bulk/preview',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({asset_ids})});
+  if(activeView!=='assets')return;
+  if(asset_ids.length!==selectedAssets.size||asset_ids.some(id=>!selectedAssets.has(id))){
+   message('Selection changed. Open verification again to review the current selection.');
+   return;
+  }
+  bulkVerificationPreview=preview;
+  bulkVerificationPage=1;bulkVerificationSearch='';
+  $('#batch-verification-search').value='';$('#batch-verification-evidence').value='';
+  $('#batch-verification-confirm').checked=false;$('#batch-verification-error').textContent='';
+  renderBulkVerificationPreview();
+  $('#batch-verification-dialog').showModal();
+ }catch(error){message(error.message,true)}
+ finally{
+  bulkVerificationLoading=false;
+  button.ariaBusy='false';button.disabled=!selectedAssets.size;button.textContent=label;
+ }
+}
 function renderBulkVerificationPreview(){if(!bulkVerificationPreview)return;const preview=bulkVerificationPreview,body=$('#batch-verification-list'),query=bulkVerificationSearch.trim().toLowerCase(),assets=preview.assets||[];body.replaceChildren();const fieldCount=assets.reduce((count,asset)=>count+asset.required_fields.length,0),blockerCount=assets.reduce((count,asset)=>count+asset.blockers.length,0);$('#batch-verification-summary').textContent=`${preview.asset_count} selected assets · ${fieldCount} core field values · ${blockerCount} open blockers. Every selected asset remains in scope.`;const filtered=assets.filter(asset=>!query||[asset.id,asset.name,asset.source?.sheet,asset.source?.row,...asset.required_fields.flatMap(field=>[verificationLabel(field.field),JSON.stringify(field.value)]),...asset.blockers].join(' ').toLowerCase().includes(query));const pages=Math.max(1,Math.ceil(filtered.length/bulkVerificationPageSize));bulkVerificationPage=Math.min(Math.max(1,bulkVerificationPage),pages);const start=(bulkVerificationPage-1)*bulkVerificationPageSize;for(const asset of filtered.slice(start,start+bulkVerificationPageSize)){const details=el('details',null,'batch-verification-asset');details.open=true;const source=asset.source?.sheet?`${asset.source.sheet} · row ${asset.source.row??'—'}`:'Manual record';details.append(el('summary',`${asset.name||'Unnamed asset'} · ${asset.id} · ${source}`));const fields=el('ul',null,'batch-verification-fields');for(const field of asset.required_fields)fields.append(el('li',`${verificationLabel(field.field)}: ${batchVerificationValue(field.value)}`));details.append(fields);if(asset.blockers.length){const blockers=el('ul',null,'batch-verification-blockers');for(const issue of asset.blockers)blockers.append(el('li',issue));details.append(blockers)}body.append(details)}if(!filtered.length)body.append(el('p','No preview rows match this search. The selected group remains unchanged.'));$('#batch-verification-page').textContent=`Showing ${filtered.length?start+1:0}–${Math.min(start+bulkVerificationPageSize,filtered.length)} of ${filtered.length} preview rows · page ${bulkVerificationPage} of ${pages} · ${assets.length} selected in total`;$('#batch-verification-prev').disabled=bulkVerificationPage===1;$('#batch-verification-next').disabled=bulkVerificationPage===pages;updateBulkVerificationApplyState()}
-function updateBulkVerificationApplyState(){$('#batch-verification-apply').disabled=!(bulkVerificationPreview&&$('#batch-verification-confirm').checked&&$('#batch-verification-evidence').value.trim())}
-async function applyBulkVerification(){const evidence=$('#batch-verification-evidence').value.trim();if(!bulkVerificationPreview||!evidence||!$('#batch-verification-confirm').checked){updateBulkVerificationApplyState();return}const button=$('#batch-verification-apply');button.disabled=true;try{const result=await api('/api/verification/bulk/apply',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({preview_id:bulkVerificationPreview.preview_id,revision:bulkVerificationPreview.revision,evidence})});$('#batch-verification-dialog').close();bulkVerificationPreview=null;selectedAssets.clear();await load();await renderAssets();await loadQuality();message(`Verified ${result.verified_asset_count} assets and ${result.verified_field_count} field values. ${result.still_excluded_count} selected assets remain excluded until their blocking issues are resolved.`)}catch(error){$('#batch-verification-error').textContent=error.message}finally{button.disabled=false;updateBulkVerificationApplyState()}}
-async function loadQuality(){const generation=++qualityGeneration;try{const result=await api('/api/quality/query',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({page:qualityPage,size:50,search:$('#quality-search').value,severity:$('#quality-severity').value})});if(generation!==qualityGeneration)return;qualityState=result;qualityPage=result.page;renderQuality();await loadSnapshots()}catch(error){message(error.message,true)}}
+function updateBulkVerificationApplyState(){$('#batch-verification-apply').disabled=bulkVerificationSaving||!(bulkVerificationPreview&&$('#batch-verification-confirm').checked&&$('#batch-verification-evidence').value.trim())}
+async function applyBulkVerification(){
+ if(bulkVerificationSaving)return;
+ const evidence=$('#batch-verification-evidence').value.trim();
+ if(!bulkVerificationPreview||!evidence||!$('#batch-verification-confirm').checked){
+  updateBulkVerificationApplyState();return;
+ }
+ const button=$('#batch-verification-apply'),label=button.textContent;
+ const dialog=$('#batch-verification-dialog');
+ bulkVerificationSaving=true;
+ button.disabled=true;button.textContent='Saving verification…';
+ for(const control of ['close','confirm','evidence'])$('#batch-verification-'+control).disabled=true;
+ let result;
+ try{
+  result=await api('/api/verification/bulk/apply',{method:'POST',headers:{'Content-Type':'application/json'},
+   body:JSON.stringify({preview_id:bulkVerificationPreview.preview_id,revision:bulkVerificationPreview.revision,evidence})});
+  dialog.close();bulkVerificationPreview=null;selectedAssets.clear();
+  await load();await renderAssets();await loadQuality();
+  message(`Verified ${result.verified_asset_count} assets and ${result.verified_field_count} field values. ${result.still_excluded_count} selected assets remain excluded until their blocking issues are resolved.`);
+ }catch(error){
+  if(result)message('Verification saved. Reload to refresh the register. '+error.message,true);
+  else $('#batch-verification-error').textContent=error.message;
+ }finally{
+  bulkVerificationSaving=false;button.textContent=label;
+  for(const control of ['close','confirm','evidence'])$('#batch-verification-'+control).disabled=false;
+  updateBulkVerificationApplyState();
+ }
+}
+function setQualityBusy(busy){
+ $('#quality-rows').inert=busy;
+ $('#quality-excluded').inert=busy;
+ for(const button of document.querySelectorAll('#quality .pagination button'))button.inert=busy||!qualityState;
+ $('#quality-next-issue').disabled=busy||!qualityState?.quality.issues.length;
+ if(busy)$('#quality-page-info').textContent='Checking the register…';
+}
+async function loadQuality(){
+ clearTimeout(qualitySearchTimer);
+ const generation=++qualityGeneration;
+ const filters={compact:true,page:qualityPage,excluded_page:excludedPage,size:50,
+  search:$('#quality-search').value,severity:$('#quality-severity').value};
+ setQualityBusy(true);
+ try{
+  const result=await api('/api/quality/query',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(filters)});
+  if(generation!==qualityGeneration)return;
+  qualityState=result;qualityPage=result.page;excludedPage=result.readiness.excluded_page;
+  renderQuality();
+  setQualityBusy(false);
+  if(!$('#snapshot-panel').hidden)await loadSnapshots();
+ }catch(error){
+  if(generation!==qualityGeneration)return;
+  qualityState=null;
+  $('#quality-rows').replaceChildren();
+  $('#quality-excluded').replaceChildren();
+  $('#quality-summary').textContent='Checks unavailable. Use Refresh checks to retry.';
+  $('#quality-page-info').textContent='';
+  $('#excluded-page-info').textContent='';
+  setQualityBusy(false);
+  message(error.message,true);
+ }
+}
 function renderDateReviewPanels(counts){
+ $('#date-tools').hidden=!Object.values(counts||{}).some(n=>n>0);
  for(const [id,key] of [['century-panel','century'],['named-year-panel','named_year'],['month-year-panel','month_year'],['year-only-panel','year_only']])$('#'+id).hidden=!(counts?.[key]>0);
 }
 function renderQuality(){
@@ -20,11 +104,20 @@ function renderQuality(){
  renderDateReviewPanels(qualityState.date_review_counts);
  $('#quality-summary').textContent=`${readiness.eligible_count} passed checks and eligible · ${readiness.excluded_count} excluded from a trusted snapshot · ${quality.issue_count} open issues across ${quality.affected_assets} assets`;
  const body=$('#quality-rows');body.replaceChildren();
- const list=quality.issues;$('#quality-page-info').textContent=`Page ${qualityState.page} of ${qualityState.pages} · ${quality.filtered_issue_count} matching open issues · issue and exclusion lists share these page controls`;$('#quality-prev').disabled=qualityState.page===1;$('#quality-next').disabled=qualityState.page===qualityState.pages;
+ const list=quality.issues;
+ $('#quality-page-info').textContent=quality.filtered_issue_count+(quality.filtered_issue_count===1?' matching issue':' matching issues')+' · Page '+qualityState.page+' of '+qualityState.pages;
+ $('#quality-prev').disabled=qualityState.page===1;
+ $('#quality-next').disabled=qualityState.page===qualityState.pages;
+ $('#excluded-page-info').textContent=readiness.excluded_count+(readiness.excluded_count===1?' excluded asset':' excluded assets')+' · Page '+readiness.excluded_page+' of '+readiness.excluded_pages;
+ $('#excluded-prev').disabled=readiness.excluded_page===1;
+ $('#excluded-next').disabled=readiness.excluded_page===readiness.excluded_pages;
  const navigationRows=list.map(issue=>({assetId:issue.asset_id,issue}));
- for(const [index,issue] of list.entries()){const row=el('tr',null,`quality-issue-row ${issue.severity==='blocking'?'quality-blocking':'quality-warning'}`),severity=el('td'),badge=el('span',issue.severity==='blocking'?'Blocking issue':'Warning','quality-severity-badge '+(issue.severity==='blocking'?'blocking':'warning'));severity.append(badge);const asset=assets.find(item=>item.id===issue.asset_id);row.append(severity,el('td',asset?assetDisplayName(asset):issue.asset_id),el('td',verificationLabel(issue.field)),el('td',issue.message));const actions=el('td'),open=el('button','Open asset','secondary');open.onclick=()=>openEditor(issue.asset_id,{issue,attentionNavigation:{rows:navigationRows,index,attention:false}});actions.append(open);if(['chronology','source-review','source-review-item','incoming-difference','identity-collision'].includes(issue.rule_id)){const resolve=el('button',issue.rule_id==='incoming-difference'?'Keep current value':'Review exception','secondary');resolve.onclick=()=>openIssueReview(issue);actions.append(resolve)}row.append(actions);body.append(row)}
- if(!list.length){const row=el('tr'),cell=el('td','No open issues match these filters. Check readiness below: passing checks alone does not verify fields.');cell.colSpan=5;row.append(cell);body.append(row)}
- const excluded=$('#quality-excluded');excluded.replaceChildren();for(const asset of readiness.excluded){const item=el('details'),title=el('summary',asset.name+' · '+asset.reasons.length+' reasons');item.append(title);for(const reason of asset.reasons)item.append(el('p',reason.startsWith('Verify ')?'Verify '+verificationLabel(reason.slice(7)):reason));const verify=el('button','Open asset to correct issues','secondary');verify.onclick=()=>openEditor(asset.asset_id);item.append(verify);excluded.append(item)}
+ for(const [index,issue] of list.entries()){const row=el('tr',null,`quality-issue-row ${issue.severity==='blocking'?'quality-blocking':'quality-warning'}`),severity=el('td'),badge=el('span',issue.severity==='blocking'?'Blocking issue':'Warning','quality-severity-badge '+(issue.severity==='blocking'?'blocking':'warning'));severity.append(badge);const asset=assets.find(item=>item.id===issue.asset_id);const identity=el('td',asset?assetDisplayName(asset):issue.asset_id);
+ const tag=asset?.tag_original||asset?.asset_number_original,name=identity.textContent;
+ if(tag&&tag!==identity.textContent)identity.append(el('small',tag,'asset-context'));
+ row.append(severity,identity,el('td',verificationLabel(issue.field)),el('td',issue.message));const actions=el('td'),open=el('button','Open asset','secondary');open.setAttribute('aria-label','Open asset '+name+(tag&&tag!==name?' · '+tag:''));open.onclick=()=>openEditor(issue.asset_id,{issue,attentionNavigation:{rows:navigationRows,index,attention:false}});actions.append(open);if(['chronology','source-review','source-review-item','incoming-difference','identity-collision'].includes(issue.rule_id)){const resolve=el('button',issue.rule_id==='incoming-difference'?'Keep current value':'Review exception','secondary');resolve.onclick=()=>openIssueReview(issue);actions.append(resolve)}row.append(actions);body.append(row)}
+ if(!list.length){const row=el('tr'),cell=el('td',quality.issue_count?'No issues match. Try a different search or reset the filters.':'No open issues in this register.');cell.colSpan=5;row.append(cell);body.append(row)}
+ const excluded=$('#quality-excluded');excluded.replaceChildren();for(const asset of readiness.excluded){const item=el('details'),title=el('summary',asset.name+' · '+asset.reasons.length+(asset.reasons.length===1?' reason':' reasons'));item.append(title);for(const reason of asset.reasons)item.append(el('p',reason.startsWith('Verify ')?'Verify '+verificationLabel(reason.slice(7)):reason));const verify=el('button','Open asset to correct issues','secondary');verify.setAttribute('aria-label','Open '+asset.name+' to correct issues');verify.onclick=()=>openEditor(asset.asset_id);item.append(verify);excluded.append(item)}
 }
 async function openVerification(assetId){try{
  const data=await api('/api/verification/'+encodeURIComponent(assetId));const dialog=$('#verification-dialog'),body=$('#verification-fields');body.replaceChildren();$('#verification-evidence').value='';$('#verification-error').textContent='';
@@ -34,25 +127,60 @@ async function openVerification(assetId){try{
  const save=$('#verification-confirm');save.onclick=async()=>{save.disabled=true;try{const fields=checkedVerificationFields(body.querySelectorAll('input'));await api('/api/verification',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({asset_id:assetId,version:data.version,fields,evidence:$('#verification-evidence').value})});dialog.close();await load();await loadQuality();message('Selected fields verified. Unchecked fields retain their existing state.')}catch(error){$('#verification-error').textContent=error.message}finally{save.disabled=false}};
  dialog.showModal();
  }catch(error){message(error.message,true)}}
-function openIssueReview(issue){const dialog=$('#issue-dialog');$('#issue-detail').textContent=issue.message;$('#issue-evidence').value='';$('#issue-error').textContent='';$('#issue-confirm').onclick=async()=>{const button=$('#issue-confirm');button.disabled=true;try{await api('/api/quality/resolve',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({issue_id:issue.issue_id,revision:qualityState.quality.revision,disposition:issue.rule_id==='incoming-difference'?'resolved':'accepted_exception',evidence:$('#issue-evidence').value})});dialog.close();await loadQuality()}catch(error){$('#issue-error').textContent=error.message}finally{button.disabled=false}};dialog.showModal()}
+function openIssueReview(issue){const dialog=$('#issue-dialog');$('#issue-detail').textContent=issue.message;$('#issue-evidence').value='';$('#issue-error').textContent='';$('#issue-confirm').onclick=async()=>{const button=$('#issue-confirm');button.disabled=true;try{await api('/api/quality/resolve',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({issue_id:issue.issue_id,revision:qualityState.quality.revision,disposition:issue.rule_id==='incoming-difference'?'resolved':'accepted_exception',evidence:$('#issue-evidence').value})});dialog.close();await load();await loadQuality()}catch(error){if(dialog.open)$('#issue-error').textContent=error.message;else message('Review saved. Reload to refresh the register. '+error.message,true)}finally{button.disabled=false}};dialog.showModal()}
 function setupQuality(){
  $('#verify-selected').onclick=openSelectedVerification;
+ $('#batch-verification-dialog').addEventListener('cancel',event=>{if(bulkVerificationSaving)event.preventDefault()});
  $('#batch-verification-close').onclick=()=>$('#batch-verification-dialog').close();
  $('#batch-verification-search').oninput=()=>{bulkVerificationSearch=$('#batch-verification-search').value;bulkVerificationPage=1;renderBulkVerificationPreview()};
  $('#batch-verification-prev').onclick=()=>{bulkVerificationPage--;renderBulkVerificationPreview()};$('#batch-verification-next').onclick=()=>{bulkVerificationPage++;renderBulkVerificationPreview()};
  $('#batch-verification-evidence').oninput=updateBulkVerificationApplyState;$('#batch-verification-confirm').onchange=updateBulkVerificationApplyState;$('#batch-verification-apply').onclick=applyBulkVerification;
- $('#quality-refresh').onclick=loadQuality;$('#quality-next-issue').onclick=()=>{const issues=qualityState?.quality.issues||[];if(issues.length){const rows=issues.map(issue=>({assetId:issue.asset_id,issue}));openEditor(rows[0].assetId,{issue:rows[0].issue,attentionNavigation:{rows,index:0,attention:false}})}else message('No open issues on this page. Check the excluded list for entries needing correction.')};$('#quality-severity').onchange=()=>{qualityPage=1;loadQuality()};let searchTimer;$('#quality-search').oninput=()=>{clearTimeout(searchTimer);searchTimer=setTimeout(()=>{qualityPage=1;loadQuality()},200)};$('#quality-prev').onclick=()=>{qualityPage--;loadQuality()};$('#quality-next').onclick=()=>{qualityPage++;loadQuality()};
+ const tabs=document.querySelectorAll('#quality-nav button');
+ for(const tab of tabs)tab.onclick=()=>{
+  for(const other of tabs){
+   other.setAttribute('aria-pressed',String(tab===other));
+   $('#'+other.getAttribute('aria-controls')).hidden=tab!==other;
+  }
+  if(!$('#snapshot-panel').hidden)loadSnapshots();
+ };
+ $('#quality-refresh').onclick=async()=>{
+  try{await load();await loadQuality()}catch(error){message(error.message,true)}
+ };
+ $('#quality-next-issue').onclick=()=>{
+  const issues=qualityState?.quality.issues||[];
+  if(!issues.length)return;
+  const rows=issues.map(issue=>({assetId:issue.asset_id,issue}));
+  openEditor(rows[0].assetId,{issue:rows[0].issue,attentionNavigation:{rows,index:0,attention:false}});
+ };
+ $('#quality-severity').onchange=()=>{qualityPage=1;loadQuality()};
+ $('#quality-reset').onclick=()=>{
+  $('#quality-search').value='';$('#quality-severity').value='';
+  qualityPage=1;loadQuality();
+ };
+ $('#quality-search').oninput=()=>{
+  clearTimeout(qualitySearchTimer);qualityGeneration++;setQualityBusy(true);
+  qualitySearchTimer=setTimeout(()=>{qualityPage=1;loadQuality()},220);
+ };
+ $('#quality-prev').onclick=()=>{qualityPage--;loadQuality()};
+ $('#quality-next').onclick=()=>{qualityPage++;loadQuality()};
+ $('#excluded-prev').onclick=()=>{excludedPage--;loadQuality()};
+ $('#excluded-next').onclick=()=>{excludedPage++;loadQuality()};
  $('#verification-close').onclick=()=>{if(!$('#verification-evidence').value&&!checkedVerificationFields($('#verification-fields').querySelectorAll('input')).length||confirm('Discard this verification draft? No verification has been saved.'))$('#verification-dialog').close()};
  $('#issue-close').onclick=()=>{if(!$('#issue-evidence').value||confirm('Discard this review draft?'))$('#issue-dialog').close()};
  for(const [id,button] of [['verification-dialog','verification-close'],['issue-dialog','issue-close']])$('#'+id).addEventListener('cancel',event=>{event.preventDefault();$('#'+button).click()});
- $('#snapshot-create').onclick=async()=>{const button=$('#snapshot-create');button.disabled=true;try{if(!qualityState)await loadQuality();const result=await api('/api/snapshots',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:$('#snapshot-name').value,revision:qualityState.readiness.revision})});const blob=new Blob([JSON.stringify(result,null,2)],{type:'application/json'}),url=URL.createObjectURL(blob),link=el('a');link.href=url;link.download='master-snapshot-'+result.snapshot_id+'.json';link.click();URL.revokeObjectURL(url);await loadSnapshots();message(`Snapshot saved: ${result.assets.length} eligible assets; ${result.excluded.length} excluded assets listed with reasons.`)}catch(error){message(error.message,true)}finally{button.disabled=false}};
+ $('#snapshot-create').onclick=async()=>{const button=$('#snapshot-create');button.disabled=true;try{if(!qualityState)await loadQuality();if(!qualityState)return;const result=await api('/api/snapshots',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:$('#snapshot-name').value,revision:qualityState.readiness.revision})});const blob=new Blob([JSON.stringify(result,null,2)],{type:'application/json'}),url=URL.createObjectURL(blob),link=el('a');link.href=url;link.download='master-snapshot-'+result.snapshot_id+'.json';link.click();URL.revokeObjectURL(url);await loadSnapshots();message(`Snapshot saved: ${result.assets.length} eligible assets; ${result.excluded.length} excluded assets listed with reasons.`)}catch(error){message(error.message,true)}finally{button.disabled=false}};
 }
 if(typeof document!=='undefined')setupQuality();
 
-async function loadBackupStatus(){try{const status=await api('/api/backup-status');$('#backup-folder').value=status.folder||'';$('#backup-copy-status').textContent=`Local backup: ${status.local_at?new Date(status.local_at).toLocaleString():'not run yet'}. Independent copy: ${status.independent_at?new Date(status.independent_at).toLocaleString() :status.independent_pending?'first copy pending (runs automatically before a change)':'not completed'}. ${status.error||''}`;if(status.retention_warning)$('#backup-copy-status').textContent+=' Retention: '+status.retention_warning;$('#backup-copy-status').className=status.error?'error':''}catch(error){message(error.message,true)}}
+async function loadBackupStatus(){try{const status=await api('/api/backup-status');$('#backup-folder').value=status.folder||'';$('#backup-copy-status').textContent=`Local backup: ${status.local_at?new Date(status.local_at).toLocaleString():'not run yet'}. Last successful recovery copy: ${status.independent_at?new Date(status.independent_at).toLocaleString() :status.independent_pending?'first copy pending (runs automatically before a change)':'not completed'}. ${status.error||''}`;if(status.retention_warning)$('#backup-copy-status').textContent+=' Retention: '+status.retention_warning;$('#backup-copy-status').className=status.error||status.retention_warning?'error':''}catch(error){message(error.message,true)}}
 function setupRecoveryAndBulk(){
  $('#backup-folder-save').onclick=async()=>{const button=$('#backup-folder-save');button.disabled=true;try{const result=await api('/api/backup-folder/browse',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});if(result.cancelled)return;await loadBackupStatus();message('Backup folder saved. The app will try the first copy automatically before a change.')}catch(error){message(error.message,true)}finally{button.disabled=false}};
- $('#backup-copy-test').onclick=async()=>{const button=$('#backup-copy-test');button.disabled=true;try{await api('/api/backup-test',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});await loadBackupStatus();await loadBackups()}catch(error){message(error.message,true)}finally{button.disabled=false}};
+ $('#backup-copy-test').onclick=async()=>{const button=$('#backup-copy-test');button.disabled=true;try{
+  const result=await api('/api/backup-test',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+  if(result.independent_success)message('Local backup and recovery copy saved.');
+  else message('Local backup saved. Recovery copy failed. '+(result.error||'Check the backup folder.'),true);
+  await loadBackupStatus();await loadBackups();
+ }catch(error){message(error.message,true)}finally{button.disabled=false}};
  $('#recovery-download').onclick=async()=>{try{const response=await fetch('/api/recovery/export');if(!response.ok){const error=await response.json();throw Error(error.error)}const blob=await response.blob(),url=URL.createObjectURL(blob),link=el('a');link.href=url;link.download='inspection-master-recovery.zip';link.click();URL.revokeObjectURL(url)}catch(error){message(error.message,true)}};
  $('#recovery-restore').onclick=async()=>{const file=$('#recovery-file').files[0];if(!file){message('Choose a recovery package first.',true);return}if(!confirm('Restore this recovery package? The current database will be backed up before replacement.'))return;const button=$('#recovery-restore');button.disabled=true;try{const result=await api('/api/recovery/restore',{method:'POST',body:await file.arrayBuffer()});selectedAssets.clear();resetImportState();await load();await loadBackupStatus();await loadBackups();if(typeof showRestoreWarning==='function')showRestoreWarning(result.warning);message('Recovery package restored. '+result.archives_restored+' source workbook files added.'+(result.warning?' '+result.warning:''),!!result.warning)}catch(error){message(error.message,true)}finally{button.disabled=false}};
  let preview=null,scope=[],generation=0,previewSignature=null;
@@ -80,11 +208,37 @@ function setupConsolidation(){
  $('#consolidate-dialog').addEventListener('cancel',event=>{event.preventDefault();$('#consolidate-close').click()});
 }
 if(typeof document!=='undefined')setupConsolidation();
-async function loadStagedImports(){try{const batches=await api('/api/import/staged'),body=$('#staged-imports');body.replaceChildren();for(const batch of batches){const row=el('div',null,'subtle-panel'),button=el('button','Resume staged import','secondary');row.append(el('p',`${batch.assets} proposed assets · ${batch.format} workbook · saved on this computer`));button.onclick=async()=>{try{const result=await api('/api/import/resume',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:batch.token})});resetImportState(true);renderImportPreview(result);message('Staged import restored. Review the preview before applying.')}catch(error){message(error.message,true)}};row.append(button);const discard=el('button','Discard staged import','danger');discard.onclick=()=>previewStoredCleanup({category:'staged',ids:[batch.token]});row.append(discard);body.append(row)}}catch(error){message(error.message,true)}}
+async function loadStagedImports(){
+ try{
+  const batches=await api('/api/import/staged'),body=$('#staged-imports');
+  body.replaceChildren();
+  for(const batch of batches){
+   const row=el('div',null,'subtle-panel');
+   const button=el('button','Resume staged import');
+   row.append(el('strong',`Saved preview · ${batch.assets} proposed ${batch.assets===1?'asset':'assets'} · ${batch.format==='legacy'?'Original':'Cleaned'} workbook`));
+   row.append(el('p','Choosing another workbook cancels this preview, even if the new file cannot be read.'));
+   button.onclick=async()=>{
+    try{
+     const result=await api('/api/import/resume',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:batch.token})});
+     resetImportState(true);
+     renderImportPreview(result);
+     message('Staged import restored. Review the preview before applying.');
+     $('#import-result').focus();
+    }catch(error){message(error.message,true)}
+   };
+   const discard=el('button','Discard staged import','secondary');
+   discard.onclick=()=>previewStoredCleanup({category:'staged',ids:[batch.token]});
+   row.append(button,discard);
+   body.append(row);
+  }
+ }catch(error){message(error.message,true)}
+}
 async function loadImportHistory(){
  const body=$('#import-history');if(!body)return;body.replaceChildren();
  try{
   const batches=await api('/api/import/history');
+  $('#coverage-content').hidden=!batches.length;
+  if(!batches.length)return;
   const showDismissed=$('#coverage-show-dismissed')?.checked===true;
   const withCoverage=typeof visibleSourceCoverage==='function'?visibleSourceCoverage(batches,showDismissed):batches.filter(batch=>!batch.evidence_deleted&&(showDismissed||!batch.dismissed)&&(batch.unclassified_count||batch.excluded_sheets?.length));
   if(!withCoverage.length){body.append(el('p',showDismissed?'No coverage entries to show.':'No active coverage entries. Enable Show dismissed coverage entries to review any you dismissed.'));return}
@@ -99,12 +253,13 @@ async function loadImportHistory(){
    const remove=el('button','Delete stored import evidence','danger');remove.type='button';remove.onclick=()=>previewStoredCleanup({category:'imports',ids:[batch.batch_id]});details.append(remove);
    body.append(details)
   }
- }catch(error){body.append(el('p',error.message,'error'))}
+ }catch(error){$('#coverage-content').hidden=false;body.append(el('p',error.message,'error'))}
 }
 function renderImportProgress(){
- const step=!importInfo&&!previewToken?0:!previewToken?1:importReview.conflicts.some(r=>!r.resolved)?2:3;
+ const ready=previewToken&&!$('#apply').hidden&&!$('#apply').disabled;
+ const step=importCommitPending||ready?3:importReview.token?2:importInfo?1:0;
  const list=$('#import-progress');
- const labels=['Select workbook','Choose scope','Review identities and changes','Commit accepted data'];
+ const labels=['Select workbook','Choose what to import','Check matches','Confirm import'];
  if(importBusy)labels[step]=importInfo?'Checking workbook matches…':'Reading workbook…';
  if(importCommitPending)labels[3]='Applying reviewed changes…';
  list.replaceChildren();
@@ -115,7 +270,7 @@ function renderImportProgress(){
   list.append(item);
  }
 }
-function renderActiveFilters(){const root=$('#active-filters');root.replaceChildren();for(const id of ['search','sheet','family','service','due-filter','review-filter','status','group-assets']){const control=$('#'+id);if(!control.value||(id==='status'&&control.value==='all'))continue;const text=control.options?control.options[control.selectedIndex]?.textContent:control.value;const button=el('button',text+' ×','secondary');button.setAttribute('aria-label','Clear filter: '+text);button.onclick=()=>{control.value=id==='status'?'all':'';assetPage=1;renderAssets()};root.append(button)}if($('#due-filter').value==='upcoming'){const now=currentMonth(),end=$('#period').value==='custom'?($('#custom-end').value||now):addMonths(now,Number($('#period').value));root.append(el('span',`Upcoming range: after ${now} through ${end}`))}}
+function renderActiveFilters(){const root=$('#active-filters');root.replaceChildren();if(typeof syncPreset==='function')syncPreset();for(const id of ['search','sheet','family','service','due-filter','review-filter','status','group-assets']){const control=$('#'+id);if(!control.value||(id==='status'&&control.value==='all'))continue;const text=control.options?control.options[control.selectedIndex]?.textContent:control.value;const button=el('button',text+' ×','secondary');button.setAttribute('aria-label','Clear filter: '+text);button.onclick=()=>{control.value=id==='status'?'all':'';assetPage=1;renderAssets()};root.append(button)}if($('#due-filter').value==='upcoming'){const now=currentMonth(),end=$('#period').value==='custom'?($('#custom-end').value||now):addMonths(now,Number($('#period').value));root.append(el('span',`Upcoming range: after ${now} through ${end}`))}}
 function setupAppearance(){const control=$('#theme-choice'),toggle=$('#theme-toggle');let choice='system';try{choice=localStorage.getItem('inspection-theme')||'system'}catch{}const media=window.matchMedia('(prefers-color-scheme: light)');const save=()=>{try{localStorage.setItem('inspection-theme',choice)}catch{}};const apply=()=>{const theme=choice==='system'?(media.matches?'light':'dark'):choice;document.documentElement.dataset.theme=theme;const next=theme==='light'?'dark':'light';toggle.textContent=(next==='light'?'☼ ':'☾ ')+next[0].toUpperCase()+next.slice(1)+' mode';toggle.setAttribute('aria-label','Switch to '+next+' mode');toggle.title='Switch to '+next+' mode';control.value=choice};control.value=['system','light','dark'].includes(choice)?choice:'system';control.onchange=()=>{choice=control.value;save();apply()};toggle.onclick=()=>{choice=document.documentElement.dataset.theme==='light'?'dark':'light';save();apply()};media.addEventListener('change',()=>{if(choice==='system')apply()});apply()}
 if(typeof document!=='undefined')setupAppearance();
 function recoverEditorDraft(current,draft){if((draft.dataEpoch||'initial')!==(typeof dataEpoch==='string'?dataEpoch:'initial'))throw Error('Working data was reset. Discard this older browser draft.');if((current.version??null)!==draft.baseVersion)throw Error('The master changed after this draft was saved. Review the saved record before reapplying your changes.');return {...current,...draft.asset,id:current.id,version:current.version,source_cells:current.source_cells}}
@@ -123,7 +278,7 @@ function persistEditorDraft(){if(!editing||!editorDirty)return;const asset={...e
 function offerEditorDraft(){const key='inspection-editor-draft:'+(editing.id||'new');try{const raw=localStorage.getItem(key);if(!raw)return;const draft=JSON.parse(raw);if((draft.dataEpoch||'initial')!==(typeof dataEpoch==='string'?dataEpoch:'initial')){$('#draft-status').textContent='A draft from a previous dataset was ignored. Use browser-data cleanup to remove it.';return}if((editing.version??null)!==draft.baseVersion){$('#draft-status').textContent='An older draft exists, but the master has changed. It was not applied.';return}if(confirm('Resume your unsaved draft from '+new Date(draft.savedAt).toLocaleString()+'? The master has not changed.')){editing=recoverEditorDraft(editing,draft);editorDrafts=new Set(draft.draftIds||[]);editorDirty=true;$('#draft-status').textContent='Recovered browser draft · master unchanged'}else{localStorage.removeItem(key)}}catch{$('#draft-status').textContent='A saved browser draft could not be recovered.'}}
 function discardEditorDraft(){try{localStorage.removeItem('inspection-editor-draft:'+(editing?.id||'new'))}catch{}}
 
-async function notifyBackupProtection(){try{const response=await fetch('/api/backup-status');if(!response.ok)return;const status=await response.json(),box=$('#backup-warning');box.hidden=!status.error;box.replaceChildren();if(status.error){box.append(el('span',(status.local_success?'Local backup saved. ':'')+'Backup copy needs attention: '+status.error+' '));const button=el('button','Review backup copies','secondary');button.onclick=()=>{show('import');if(typeof showManagement==='function')showManagement('Backups')};box.append(button)}}catch{}}
+async function notifyBackupProtection(){try{const response=await fetch('/api/backup-status');if(!response.ok)return;const status=await response.json(),box=$('#backup-warning');box.hidden=!status.error&&!status.retention_warning;box.replaceChildren();if(!box.hidden){box.append(el('span',[status.error,status.retention_warning].filter(Boolean).join(' ')+' '));const button=el('button','Review backup copies','secondary');button.onclick=()=>{show('import');if(typeof showManagement==='function')showManagement('Backups')};box.append(button)}}catch{}}
 if(typeof document!=='undefined')notifyBackupProtection();
 
 function setupBulkRevert(){const button=$('#bulk-revert-last');try{const id=sessionStorage.getItem('inspection-last-bulk');if(id){button.dataset.operation=id;button.hidden=false}}catch{}button.onclick=()=>{$('#bulk-revert-reason').value='';$('#bulk-revert-error').textContent='';$('#bulk-revert-dialog').showModal()};$('#bulk-revert-close').onclick=()=>$('#bulk-revert-dialog').close();$('#bulk-revert-confirm').onclick=async()=>{const confirmButton=$('#bulk-revert-confirm');confirmButton.disabled=true;try{await api('/api/bulk/revert',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({operation_id:button.dataset.operation,reason:$('#bulk-revert-reason').value})});button.hidden=true;try{sessionStorage.removeItem('inspection-last-bulk')}catch{}$('#bulk-revert-dialog').close();await load();await loadQuality();message('Bulk correction reverted with a new correction event. Verify changed fields again.')}catch(error){$('#bulk-revert-error').textContent=error.message}finally{confirmButton.disabled=false}}}

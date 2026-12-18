@@ -22,6 +22,8 @@ WHEELS = {
 SOURCES = (
     'app.py', 'Start Inspection App.bat', 'README.md', 'requirements-windows.txt',
     'tools/bootstrap_windows.ps1', 'tools/package_windows.py',
+    'tools/check_browser.py', 'tools/check_browser.cjs',
+    'docs/application-review.md', 'docs/excel-workflows.md', 'docs/data-contract.md',
     'tools/profile_workbook.py', 'tools/benchmark_master.py', 'docs/audit-fixes-2026-12-04.md',
 )
 SOURCES += tuple('inspection_app/' + name for name in """
@@ -109,7 +111,7 @@ def build(runtime_zip, output, wheel_dir=None):
                     if not item.is_dir():
                         data = archive.read(item)
                         if item.filename == 'python314._pth':
-                            data = b'python314.zip\n.\n../..\nLib/site-packages\nimport site\n'
+                            data = b'python314.zip\n.\n..\\..\nLib\\site-packages\nimport site\n'
                         add(base + item.filename, data)
         required = ('python.exe', 'python314.dll', 'python314.zip', 'python314._pth')
         if not all(base + name in manifest for name in required):

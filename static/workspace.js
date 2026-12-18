@@ -12,7 +12,7 @@ while (managementNav.nextElementSibling && managementNav.nextElementSibling !== 
 managementNav.after(importControls);
 const managementGroups = {
  Import:['import-history'], Export:['excel','export'], Backups:['copies','backups'],
- Recovery:['recovery','restore'], Settings:['appearance','stored-data'],
+ Recovery:['recovery','restore'], Settings:['appearance','stored-data','clear'],
 };
 function showManagement(label) {
  importControls.hidden = label !== 'Import';
@@ -26,32 +26,60 @@ for (const label of Object.keys(managementGroups)) {
 }
 showManagement('Import');
 for (const button of document.querySelectorAll('[data-open-excel]')) button.addEventListener('click', () => showManagement('Export'), {capture:true});
-$('#first-import').addEventListener('click', () => showManagement('Import'));
-
-const search = el('form', null, 'workspace-controls');
-const searchInput = el('input');
-searchInput.type = 'search';
-searchInput.placeholder = 'Find an asset';
-searchInput.setAttribute('aria-label', 'Find an asset across the register');
-search.append(searchInput, el('button','Search','secondary'));
-search.onsubmit = event => {
- event.preventDefault();
- $('#reset-filters').click();
- $('#search').value = searchInput.value;
- show('assets');
- $('#search').focus();
+function openManagement(label) {
+ showManagement(label);
+ show('import');
+}
+$('#go-excel').onclick = () => {
+ showManagement('Export');
+ $('#excel-panel input[type=file]').focus();
 };
-const sidebar = el('button','Collapse sidebar','secondary sidebar-toggle');
-sidebar.setAttribute('aria-controls','app-rail');
-sidebar.setAttribute('aria-expanded','true');
+$('#first-import').onclick = () => openManagement('Import');
+$('#first-recover').onclick = () => openManagement('Recovery');
+$('#first-add').onclick = () => openEditor(null);
+for (const link of document.querySelectorAll('[data-destination]')) {
+ link.onclick = () => show(link.dataset.destination);
+}
+
+const menu = $('#menu-toggle');
+function setMenu(open) {
+ menu.setAttribute('aria-expanded',String(open));
+}
+menu.onclick = () => setMenu(menu.getAttribute('aria-expanded') !== 'true');
+$('#app-rail').addEventListener('keydown', event => {
+ if (event.key === 'Escape' && menu.getAttribute('aria-expanded') === 'true') {
+  setMenu(false);
+  menu.focus();
+ }
+});
+const finder = $('#asset-finder');
+function updateWorkspaceNavigation(view) {
+ if (menu.getAttribute('aria-expanded') === 'true') {
+  setMenu(false);
+  menu.focus();
+ }
+ finder.hidden = view === 'assets';
+}
+updateWorkspaceNavigation(activeView);
+
+function findAssets(query) {
+ resetRegisterFilters(query);
+ show('assets');
+ $('#search').focus({preventScroll:true});
+}
+finder.onsubmit = event => {
+ event.preventDefault();
+ findAssets($('#find-asset').value.trim());
+ finder.reset();
+};
+$('#open-register').onclick = () => findAssets('');
+const sidebar = $('#sidebar-toggle');
 sidebar.onclick = () => {
  const compact = document.querySelector('.app-shell').classList.toggle('compact-rail');
- sidebar.textContent = compact ? 'Expand sidebar' : 'Collapse sidebar';
+ sidebar.title = compact ? 'Expand sidebar' : 'Collapse sidebar';
+ sidebar.setAttribute('aria-label',sidebar.title);
  sidebar.setAttribute('aria-expanded', String(!compact));
 };
-const latestBackup = el('span','', 'latest-backup');
-latestBackup.id = 'latest-backup';
-document.querySelector('.topbar').prepend(sidebar, search, latestBackup);
 loadBackups();
 
 const table = $('#assets table');
@@ -66,7 +94,7 @@ for (const [name, className] of [['Compact rows','compact-rows'],...['Tag','Sour
  label.prepend(checkbox);
  options.append(label);
 }
-table.closest('.table-wrap').before(options);
+$('.advanced-filters').after(options);
 const headers = [...table.querySelectorAll('thead th')].slice(1,5);
 for (const [index,key] of ['name','tag_original','source_sheet','service_status_original'].entries()) {
  const header = headers[index];
@@ -83,7 +111,7 @@ for (const [index,key] of ['name','tag_original','source_sheet','service_status_
 }
 
 const filterIds = ['search','sheet','family','service','status','due-filter','review-filter','group-assets'];
-const presetBar = el('div',null,'workspace-controls');
+const presetBar = el('div',null,'workspace-controls saved-filters');
 const preset = el('select');
 preset.setAttribute('aria-label','Saved register filters');
 const savePreset = el('button','Save filter','secondary');
@@ -93,7 +121,7 @@ try { presets = JSON.parse(localStorage.getItem('register-filter-presets') || '[
 function displayPresets() {
  preset.replaceChildren(new Option('Saved filters',''));
  for (const [index,entry] of presets.entries()) preset.add(new Option(entry.name,index));
- removePreset.disabled = !preset.value;
+ removePreset.hidden = !preset.value;
 }
 savePreset.onclick = () => {
  const name = prompt('Name this register filter')?.trim();
@@ -103,7 +131,7 @@ savePreset.onclick = () => {
  localStorage.setItem('register-filter-presets',JSON.stringify(presets));
  displayPresets();
  preset.value = String(presets.length-1);
- removePreset.disabled = false;
+ removePreset.hidden = false;
 };
 removePreset.onclick = () => {
  presets.splice(Number(preset.value),1);
@@ -111,7 +139,7 @@ removePreset.onclick = () => {
  displayPresets();
 };
 preset.onchange = () => {
- removePreset.disabled = !preset.value;
+ removePreset.hidden = !preset.value;
  if (!preset.value) return;
  onlyRecentRecon = onlyConfirmedRecon = false;
  for (const id of filterIds) $('#'+id).value = presets[Number(preset.value)].values[id] || '';
@@ -120,7 +148,14 @@ preset.onchange = () => {
 };
 displayPresets();
 presetBar.append(preset,savePreset,removePreset);
-options.append(presetBar);
+$('.advanced-filters').before(presetBar);
+function syncPreset() {
+ const entry = preset.value && presets[Number(preset.value)];
+ if (entry && filterIds.some(id => $('#'+id).value !== entry.values[id])) {
+  preset.value = '';
+  removePreset.hidden = true;
+ }
+}
 
 
 function renderMonthlyWorkload(rows, start, end) {

@@ -27,7 +27,7 @@ let savedBackups=[],selectedBackupNames=new Set();
 let activeView='dashboard', registerSearchTimer=null, registerRequest=null, remarksRequest=null, importCommitPending=false;
 const el=(tag,text,cls)=>{const x=document.createElement(tag);if(text!==undefined&&text!==null)x.textContent=String(text);if(cls)x.className=cls;return x};
 function requestHeaders(headers){return {...(headers||{}),'X-App-Token':token,'X-Data-Epoch':dataEpoch}}
-async function api(path,options={}){options.headers=requestHeaders(options.headers);let r=await fetch(path,options);let data=await r.json();if(!r.ok)throw Error(data.error||'Request failed');if(options.method&&!['/api/register/query','/api/quality/query'].includes(path)&&typeof notifyBackupProtection==='function')notifyBackupProtection();return data}
+async function api(path,options={}){options.headers=requestHeaders(options.headers);let r=await fetch(path,options);let data=await r.json();if(!r.ok)throw Error(data.error||'Request failed');if(options.method&&!['/api/register/query','/api/register/export','/api/quality/query'].includes(path)&&typeof notifyBackupProtection==='function')notifyBackupProtection();return data}
 function message(text,error=false){const box=$('#message');box.className=text?(error?'error':'info'):'';box.textContent=text||''}
 function showRestoreWarning(warning){
  const banner=$('#restore-evidence-warning');banner.hidden=!warning;banner.replaceChildren();
@@ -56,6 +56,7 @@ function show(view, recordHistory=true){
  if (recordHistory && changed && typeof history !== 'undefined') history.pushState(null,'','#'+view);
  activeView=view;
  if (changed && typeof window !== 'undefined') window.scrollTo(0,0);
+ if(typeof updateWorkspaceNavigation==='function')updateWorkspaceNavigation(view);
  if(view!=='assets')cancelRegisterSearch();
  if(view==='reconciliation'){
   const screen=$('#reconciliation');screen.inert=true;screen.setAttribute('aria-busy','true');
@@ -77,23 +78,88 @@ function due(i){return i.next_inspection_month||i.scheduling_condition||'—'}
 function active(a){return a.record_status!=='Archived'}
 function applicable(i){return String(i.applicable).toLowerCase()==='yes'}
 function scopeNeedsDecision(i){return String(i?.applicable).toLowerCase()==='review'}
-async function load(){serverVisibleRows=null;assets=await api('/api/assets?summary=overview');if(activeView==='reconciliation')await loadReconciliationRemarks();const current=$('#sheet').value;const values=[...new Set(assets.map(a=>a.source_sheet).filter(Boolean))].sort();$('#sheet').replaceChildren(el('option','All source sheets'));$('#sheet').firstChild.value='';for(const x of values){let o=el('option',x);o.value=x;$('#sheet').append(o)}{let manual=el('option','Manual');manual.value='__manual__';$('#sheet').append(manual)}$('#sheet').value=current;const yearSheet=$('#year-sheet'),previousYearSheet=yearSheet.value;yearSheet.replaceChildren(el('option','All source sheets'));yearSheet.firstChild.value='';for(const value of values){const option=el('option',value);option.value=value;yearSheet.append(option)}if(assets.some(a=>!a.source_sheet)){const option=el('option','Manual');option.value='__manual__';yearSheet.append(option)}yearSheet.value=previousYearSheet;for(const [selector,key] of [['#family','family'],['#service','service_status_original']]){const select=$(selector),previous=select.value;while(select.options.length>1)select.remove(1);for(const value of [...new Set(assets.map(a=>a[key]).filter(Boolean))].sort()){let option=el('option',value);option.value=value;select.append(option)}select.value=previous}if(activeView==='dashboard')renderDashboard()}
-function renderDashboard(){if($('#first-use')){$('#first-use').hidden=assets.length>0;$('#first-import').onclick=()=>show('import')}const now=currentMonth(),end=$('#period').value==='custom'?($('#custom-end').value||now):addMonths(now,Number($('#period').value));const counts={overdue:0,due:0,upcoming:0,undated:0,review:0,overdueOSI:0,overdueInternal:0};const dueRows=[], pendingRows=[],conditionRows=[];for(const a of assets){if(!active(a))continue;for(const i of a.inspections||[]){if(scopeNeedsDecision(i)){counts.review++;pendingRows.push([a,i]);continue}if(!applicable(i))continue;if(i.review_status==='Review'){counts.review++;pendingRows.push([a,i]);continue}const d=i.next_inspection_month;if(!d){counts.undated++;if(i.scheduling_condition&&i.scheduling_condition.trim())conditionRows.push([a,i]);else pendingRows.push([a,i])}else if(d<now){counts.overdue++;if(i.inspection_type==='OSI')counts.overdueOSI++;else if(i.inspection_type==='Internal')counts.overdueInternal++;dueRows.push([d,a,i])}else if(d===now){counts.due++;dueRows.push([d,a,i])}else if(d<=end){counts.upcoming++;dueRows.push([d,a,i])}}}const summary=$('#sheet-summary');summary.replaceChildren();let sheets={};for(const a of assets.filter(active)){let name=a.source_sheet||'Manual';sheets[name]=(sheets[name]||0)+1}for(const name of Object.keys(sheets).sort()){let b=el('button',`${name} · ${sheets[name]}`);b.onclick=()=>{selectSourceSheet(name==='Manual'?'__manual__':name);show('assets')};summary.append(b)}let cards=$('#cards');cards.replaceChildren();for(const [label,key] of [['Overdue OSI','overdueOSI'],['Overdue internal','overdueInternal'],['Due this month','due'],['Upcoming','upcoming'],['No date / condition','undated'],['Inspections needing review','review']]){let card=el('button',null,'card '+key);card.append(el('span',label,'card-label'),el('strong',counts[key].toLocaleString()),el('span','View assets','card-link'));card.type='button';const open=()=>{onlyRecentRecon=false;onlyConfirmedRecon=false;assetPage=1;for(const id of ['search','sheet','family','service'])$('#'+id).value='';$('#status').value='active';$('#due-filter').value=key==='due'?'due':key==='upcoming'?'upcoming':key==='undated'?'undated':key==='review'?'inspectionReview':key.startsWith('overdue')?key:'';$('#review-filter').value='';show('assets')};card.onclick=open;cards.append(card)}dueRows.sort((a,b)=>a[0].localeCompare(b[0]));const overview=$('#overview-strip');overview.replaceChildren();
- const activeAssets=assets.filter(active),scheduled=activeAssets.reduce((n,a)=>n+(a.inspections||[]).filter(i=>applicable(i)&&i.review_status!=='Review'&&i.next_inspection_month).length,0);
+async function load(){serverVisibleRows=null;assets=await api('/api/assets?summary=overview');if(activeView==='reconciliation')await loadReconciliationRemarks();const current=$('#sheet').value;const values=[...new Set(assets.map(a=>a.source_sheet).filter(Boolean))].sort();$('#sheet').replaceChildren(el('option','All source sheets'));$('#sheet').firstChild.value='';for(const x of values){let o=el('option',x);o.value=x;$('#sheet').append(o)}{let manual=el('option','Manual');manual.value='__manual__';$('#sheet').append(manual)}$('#sheet').value=current;const yearSheet=$('#year-sheet'),previousYearSheet=yearSheet.value;yearSheet.replaceChildren(el('option','All source sheets'));yearSheet.firstChild.value='';for(const value of values){const option=el('option',value);option.value=value;yearSheet.append(option)}if(assets.some(a=>!a.source_sheet)){const option=el('option','Manual');option.value='__manual__';yearSheet.append(option)}yearSheet.value=previousYearSheet;for(const [selector,key] of [['#family','family'],['#service','service_status_original']]){const select=$(selector),previous=select.value;while(select.options.length>1)select.remove(1);for(const value of [...new Set(assets.map(a=>a[key]).filter(Boolean))].sort()){let option=el('option',value);option.value=value;select.append(option)}select.value=previous}if(activeView==='dashboard')renderDashboard();if(activeView==='yearly')renderYearly()}
+function renderDashboard(){
+ const empty=assets.length===0;
+ $('#dashboard-loading').hidden=true;
+ $('#first-use').hidden=!empty;
+ for(const id of ['schedule-heading','dashboard-summary','dashboard-work'])$('#'+id).hidden=empty;
+ if(empty)return;
+ const now=currentMonth();
+ const end=$('#period').value==='custom'?($('#custom-end').value||now):addMonths(now,Number($('#period').value));
+ const counts={due:0,upcoming:0,undated:0,review:0,overdueOSI:0,overdueInternal:0};
+ const dueRows=[],pendingRows=[],conditionRows=[];
+ const activeAssets=assets.filter(active);
+ const sheets=new Map();
+ for(const asset of activeAssets){
+  const sheet=asset.source_sheet||'Manual';
+  sheets.set(sheet,(sheets.get(sheet)||0)+1);
+  for(const inspection of asset.inspections||[]){
+   if(scopeNeedsDecision(inspection)||(applicable(inspection)&&inspection.review_status==='Review')){
+    counts.review++;
+    pendingRows.push([asset,inspection]);
+    continue;
+   }
+   if(!applicable(inspection))continue;
+   const month=inspection.next_inspection_month;
+   if(!month){
+    counts.undated++;
+    const queue=inspection.scheduling_condition?.trim()?conditionRows:pendingRows;
+    queue.push([asset,inspection]);
+    continue;
+   }
+   if(month<now){
+    if(inspection.inspection_type==='OSI')counts.overdueOSI++;
+    else if(inspection.inspection_type==='Internal')counts.overdueInternal++;
+   }else if(month===now)counts.due++;
+   else if(month<=end)counts.upcoming++;
+   else continue;
+   dueRows.push([month,asset,inspection]);
+  }
+ }
+ const summary=$('#sheet-summary');
+ summary.replaceChildren();
+ for(const name of [...sheets.keys()].sort()){
+  const button=el('button',name+' · '+sheets.get(name));
+  button.onclick=()=>{selectSourceSheet(name==='Manual'?'__manual__':name);show('assets')};
+  summary.append(button);
+ }
+ const cards=$('#cards');
+ cards.replaceChildren();
+ const metrics=[
+  ['Overdue OSI','overdueOSI'],['Overdue internal','overdueInternal'],['Due this month','due'],
+  ['Upcoming','upcoming'],['No set date','undated'],['Needs review','review']
+ ];
+ for(const [label,key] of metrics){
+  const card=el('button',null,'card '+key);
+  card.type='button';
+  card.append(el('span',label,'card-label'),el('strong',counts[key].toLocaleString()),el('span','View matching assets','sr-only'));
+  card.onclick=()=>openSchedule(key==='review'?'inspectionReview':key);
+  cards.append(card);
+ }
+ function openSchedule(filter){
+  onlyRecentRecon=false;onlyConfirmedRecon=false;assetPage=1;
+  for(const id of ['search','sheet','family','service','review-filter','group-assets'])$('#'+id).value='';
+  $('#status').value='active';$('#due-filter').value=filter;
+  show('assets');
+ }
+ dueRows.sort((a,b)=>a[0].localeCompare(b[0]));const overview=$('#overview-strip');overview.replaceChildren();
+ const scheduled=activeAssets.reduce((n,a)=>n+(a.inspections||[]).filter(i=>applicable(i)&&i.review_status!=='Review'&&i.next_inspection_month).length,0);
  for(const [value,label] of [[activeAssets.length,'Active assets'],[scheduled,'Dated inspections'],[new Set(activeAssets.map(a=>a.source_sheet).filter(Boolean)).size,'Source sheets']]){const item=el('div',null,'overview-item');item.append(el('strong',value.toLocaleString()),el('span',label));overview.append(item)}
- overview.append(el('span','Local register · '+new Date().toLocaleDateString(undefined,{month:'short',year:'numeric'}),'overview-date'));
+ overview.append(el('span',new Date().toLocaleDateString(undefined,{month:'long',year:'numeric'}),'overview-date'));
  const area=$('#dashboard-list');area.replaceChildren();
 const overdue=dueRows.filter(([d])=>d<now), upcoming=dueRows.filter(([d])=>d>=now);
 if(typeof renderMonthlyWorkload==='function')renderMonthlyWorkload(upcoming,now,end);
-const agePanel=$('#aging-panel');agePanel.hidden=!overdue.length;agePanel.replaceChildren();const ageHead=el('div',null,'aging-head');ageHead.append(el('h2','Overdue by scheduled month'),el('p','Calendar-month ranges; each count represents an inspection.'));agePanel.append(ageHead);const ageGrid=el('div',null,'aging-grid');for(const [label,key,min,max] of [['1–3 months','age1',1,3],['4–6 months','age2',4,6],['7–12 months','age3',7,12],['13+ months','age4',13,Infinity]]){const count=overdue.filter(([d])=>{const age=overdueAgeMonths(d,now);return age>=min&&age<=max}).length,b=el('button',null,'aging-card');b.type='button';b.append(el('strong',count.toLocaleString()),el('span',label));b.onclick=()=>{onlyRecentRecon=false;onlyConfirmedRecon=false;for(const id of ['search','sheet','family','service','review-filter'])$('#'+id).value='';$('#status').value='active';$('#due-filter').value=key;assetPage=1;show('assets')};ageGrid.append(b)}agePanel.append(ageGrid);
+const agePanel=$('#aging-panel');agePanel.hidden=!overdue.length;agePanel.replaceChildren();const ageHead=el('div',null,'aging-head');ageHead.append(el('h2','Overdue by scheduled month'),el('p','Each count is an inspection. Select a range to see the assets.'));agePanel.append(ageHead);const ageGrid=el('div',null,'aging-grid');for(const [label,key,min,max] of [['1–3 months','age1',1,3],['4–6 months','age2',4,6],['7–12 months','age3',7,12],['13+ months','age4',13,Infinity]]){const count=overdue.filter(([d])=>{const age=overdueAgeMonths(d,now);return age>=min&&age<=max}).length,b=el('button',null,'aging-card');b.type='button';b.append(el('strong',count.toLocaleString()),el('span',label));b.onclick=()=>openSchedule(key);ageGrid.append(b)}agePanel.append(ageGrid);
 
-const grid=el('div',null,'queue-grid');grid.append(queuePanel('Overdue inspections','Past their scheduled inspection month.',overdue),queuePanel('Due & upcoming','Scheduled within your selected period.',upcoming));area.append(queuePanel('Needs a closer look','Inspections that deviate from the agreed data-quality criteria.',pendingRows.map(([a,i])=>[i.next_inspection_month,a,i]).sort((a,b)=>Number(b[2].review_status==='Review')-Number(a[2].review_status==='Review')),{attention:true}),grid);
+const grid=el('div',null,'queue-grid');grid.append(queuePanel('Overdue inspections','Past their scheduled inspection month.',overdue),queuePanel('Due & upcoming','Scheduled within your selected period.',upcoming));area.append(queuePanel('Needs a closer look','Check the flagged details before scheduling these inspections.',pendingRows.map(([a,i])=>[i.next_inspection_month,a,i]).sort((a,b)=>Number(b[2].review_status==='Review')-Number(a[2].review_status==='Review')),{attention:true}),grid);
 const assetProblems=activeAssets.filter(a=>a.asset_review_reasons?.length);if(assetProblems.length)area.append(assetReviewPanel(assetProblems));
-if(!overdue.length&&!upcoming.length&&!pendingRows.length&&!assetProblems.length&&!conditionRows.length&&activeAssets.length)area.append(el('p','No inspections or asset checks in this worklist.','empty-state'));
+if(!activeAssets.length)area.append(el('p','All assets are archived. In the master register, choose More filters and grouping, then Archived only.','empty-state'));
+else if(!overdue.length&&!upcoming.length&&!pendingRows.length&&!assetProblems.length&&!conditionRows.length)area.append(el('p','No inspections or asset checks in this worklist.','empty-state'));
 if(conditionRows.length)area.append(queuePanel('Scheduled by condition','These schedules pass data checks; their recorded conditions remain visible.',conditionRows.map(([a,i])=>[null,a,i])));
-renderSheetShortcuts();}
+}
 function assetReviewPanel(records){
- const panel=el('div',null,'queue-panel'),heading=el('div',null,'queue-head');heading.append(el('h2','Asset details needing checking'),el('span',records.length,'queue-count'));panel.append(heading,el('p','These asset-level issues need checking. Valid inspection dates remain in their schedule queues.'));
+ const panel=el('div',null,'queue-panel'),heading=el('div',null,'queue-head');heading.append(el('h2','Asset details needing checking'),el('span',records.length,'queue-count'));panel.append(heading,el('p','Check these asset details. Valid inspection dates still appear in the schedule.'));
  const visible=records.slice(0,100),navigationRows=visible.map(asset=>({assetId:asset.id}));
  for(const [index,asset] of visible.entries()){const row=el('div',null,'backup-row'),open=el('button','Open '+assetDisplayName(asset),'secondary');open.onclick=()=>openEditor(asset.id,{attentionNavigation:{rows:navigationRows,index,attention:false}});row.append(el('p',assetDisplayName(asset)+' · '+asset.asset_review_reasons.join('; ')),open);panel.append(row)}
  if(records.length>100)panel.append(el('p','Showing the first 100 assets. Use the register review filter to see all entries.'));
@@ -124,7 +190,7 @@ function enableAssetRow(row,id,onOpen){
 }
 function queuePanel(title,description,rows,options={}){
  const panel=el('div',null,'queue-panel'),head=el('div',null,'queue-head'),text=el('div');
- text.append(el('h2',title),el('p',description));head.append(text,el('span',rows.length,'queue-count'));if(options.attention){panel.classList.add('attention-queue');const action=el('button','View all in Assets','secondary');action.type='button';action.onclick=viewDashboardAttention;head.append(action)}panel.append(head);if(options.attention&&rows.length){const summary=el('p',null,'attention-summary');summary.textContent=`${rows.length} inspections need checking against the agreed criteria. Open a row to inspect it.`;panel.append(summary)}
+ text.append(el('h2',title),el('p',description));head.append(text,el('span',rows.length,'queue-count'));if(options.attention){panel.classList.add('attention-queue');const action=el('button','View in register','secondary');action.type='button';action.onclick=viewDashboardAttention;head.append(action)}panel.append(head);
  if(!rows.length){panel.hidden=true;return panel}
  const wrap=el('div',null,'table-wrap queue-scroll'),table=el('table'),thead=el('thead'),header=el('tr');
  for(const label of (options.attention?['Asset','Inspection','What needs attention','']:['Asset','Inspection','Schedule','']))header.append(el('th',label));thead.append(header);table.append(thead);
@@ -179,7 +245,24 @@ function groupAssetRows(records,key){
  return [...groups].sort((a,b)=>a[0]==='Unspecified'?1:b[0]==='Unspecified'?-1:a[0].localeCompare(b[0],undefined,{numeric:true})).map(([label,assets])=>({label,assets}));
 }
 function visibleAssetRows(){if(serverVisibleRows)return serverVisibleRows;const records=groupAssetRows(assets.filter(matches),$('#group-assets').value).flatMap(group=>group.assets);const result=paginateAssets(records,assetPage,shown);assetPage=result.page;return result.rows}
-async function renderAssets(){cancelRegisterSearch();const generation=registerGeneration;const request=new AbortController();registerRequest=request;renderSheetShortcuts();if(typeof renderActiveFilters==='function')renderActiveFilters();let page;try{const now=currentMonth();page=await api('/api/register/query',{method:'POST',signal:request.signal,headers:{'Content-Type':'application/json'},body:JSON.stringify({compact:true,sort:registerSort.key,descending:registerSort.descending,page:assetPage,size:shown,search:$('#search').value,sheet:$('#sheet').value,family:$('#family').value,service:$('#service').value,due:$('#due-filter').value,review:$('#review-filter').value,status:$('#status').value,group:$('#group-assets').value,current:now,end:$('#period').value==='custom'?($('#custom-end').value||now):addMonths(now,Number($('#period').value)),ids:onlyRecentRecon?Object.keys(recentReconUpdates):onlyConfirmedRecon?Object.keys(confirmedReconHighlights):null})});if(generation!==registerGeneration)return;serverVisibleRows=page.rows;assetPage=page.page}catch(error){if(generation===registerGeneration&&error.name!=='AbortError')message(error.message,true);return}finally{if(registerRequest===request)registerRequest=null}$('#asset-count').textContent=`${page.total} ${page.total===1?'asset':'assets'}`+(onlyRecentRecon?' · showing last reconciliation update':onlyConfirmedRecon?' · showing confirmed reconciliation matches':'');const body=$('#asset-rows');body.replaceChildren();let lastGroup=null;const visible=visibleAssetRows(),navigationRows=visible.map(asset=>({assetId:asset.id}));for(const [index,a] of visible.entries()){const groupKey=$('#group-assets').value,groupLabel=groupKey?(String(a[groupKey]||'').trim()||'Unspecified'):'';if(groupKey&&groupLabel!==lastGroup){const row=el('tr',null,'asset-group'),cell=el('th',groupLabel);cell.colSpan=8;cell.scope='rowgroup';row.append(cell);body.append(row);lastGroup=groupLabel}let tr=el('tr');const open=()=>openEditor(a.id,{attentionNavigation:{rows:navigationRows,index,attention:false}});enableAssetRow(tr,a.id,open);if(recentReconUpdates[a.id])tr.classList.add('recon-updated-row');if(confirmedReconHighlights[a.id])tr.classList.add('recon-confirmed-row');const pick=el('td'),box=el('input');box.type='checkbox';box.checked=selectedAssets.has(a.id);box.setAttribute('aria-label','Select '+assetDisplayName(a));box.onchange=()=>{if(box.checked)selectedAssets.add(a.id);else selectedAssets.delete(a.id);updateSelectionBar()};pick.append(box);tr.append(pick);let osi=(a.inspections||[]).find(i=>i.inspection_type==='OSI'),int=(a.inspections||[]).find(i=>i.inspection_type==='Internal');const identity=el('td',null,'asset-identity');identity.append(el('span',assetDisplayName(a),'asset-name'),el('span',[a.family,a.location_from,assetDisplayName(a)!==a.name?'Name missing · source row '+(a.source_row||'—'):''].filter(Boolean).join(' · '),'asset-context'));if(a.quality_status)identity.append(el('span',a.quality_status,'badge '+(a.quality_status==='Passed checks'?'upcoming':'review')));if(recentReconUpdates[a.id])identity.append(el('span','Updated by reconciliation','recon-updated-label'));if(confirmedReconHighlights[a.id])identity.append(el('span',confirmedReconHighlights[a.id].some(r=>Object.keys(r.changes||{}).length)?'Match confirmed · selected changes not applied':'Match confirmed · no pending changes','recon-pending-label'));tr.append(identity);for(const value of [a.tag_original||a.asset_number_original,a.source_sheet,a.service_status_original])tr.append(el('td',value||'—'));for(const i of [osi,int]){const cell=el('td');cell.append(inspectionBadge(i));tr.append(cell)}let td=el('td');let b=el('button','Open');b.onclick=open;td.append(b);tr.append(td);body.append(tr)}if(!page.total){let row=el('tr'),cell=el('td',assets.length ? 'No assets match the current filters. Adjust or reset filters.' : 'Your register is empty. Import a workbook or create an asset to get started.','empty-state');cell.colSpan=8;row.append(cell);body.append(row)}assetPage=page.page;$('#page-info').textContent=`Page ${page.page} of ${page.pages}`;$('#page-prev').disabled=page.page===1;$('#page-next').disabled=page.page===page.pages;updateSelectionBar()}
+function registerFilters(){
+ const now=currentMonth();
+ return {
+  sort:registerSort.key,descending:registerSort.descending,
+  search:$('#search').value,sheet:$('#sheet').value,family:$('#family').value,service:$('#service').value,
+  due:$('#due-filter').value,review:$('#review-filter').value,status:$('#status').value,group:$('#group-assets').value,
+  current:now,end:$('#period').value==='custom'?($('#custom-end').value||now):addMonths(now,Number($('#period').value)),
+  ids:onlyRecentRecon?Object.keys(recentReconUpdates):onlyConfirmedRecon?Object.keys(confirmedReconHighlights):null
+ };
+}
+async function renderAssets(){cancelRegisterSearch();const generation=registerGeneration;const request=new AbortController();registerRequest=request;renderSheetShortcuts();if(typeof renderActiveFilters==='function')renderActiveFilters();let page;try{page=await api('/api/register/query',{method:'POST',signal:request.signal,headers:{'Content-Type':'application/json'},body:JSON.stringify({...registerFilters(),compact:true,page:assetPage,size:shown})});if(generation!==registerGeneration)return;serverVisibleRows=page.rows;assetPage=page.page}catch(error){if(generation===registerGeneration&&error.name!=='AbortError')message(error.message,true);return}finally{if(registerRequest===request)registerRequest=null}$('#asset-count').textContent=`${page.total} ${page.total===1?'asset':'assets'}`+(onlyRecentRecon?' · showing last reconciliation update':onlyConfirmedRecon?' · showing confirmed reconciliation matches':'');const body=$('#asset-rows');body.replaceChildren();let lastGroup=null;const visible=visibleAssetRows(),navigationRows=visible.map(asset=>({assetId:asset.id}));for(const [index,a] of visible.entries()){const groupKey=$('#group-assets').value,groupLabel=groupKey?(String(a[groupKey]||'').trim()||'Unspecified'):'';if(groupKey&&groupLabel!==lastGroup){const row=el('tr',null,'asset-group'),cell=el('th',groupLabel);cell.colSpan=8;cell.scope='rowgroup';row.append(cell);body.append(row);lastGroup=groupLabel}let tr=el('tr');const open=()=>openEditor(a.id,{attentionNavigation:{rows:navigationRows,index,attention:false}});enableAssetRow(tr,a.id,open);if(recentReconUpdates[a.id])tr.classList.add('recon-updated-row');if(confirmedReconHighlights[a.id])tr.classList.add('recon-confirmed-row');const pick=el('td'),box=el('input');box.type='checkbox';box.checked=selectedAssets.has(a.id);box.setAttribute('aria-label','Select '+assetDisplayName(a));box.onchange=()=>{if(box.checked)selectedAssets.add(a.id);else selectedAssets.delete(a.id);updateSelectionBar()};pick.append(box);tr.append(pick);let osi=(a.inspections||[]).find(i=>i.inspection_type==='OSI'),int=(a.inspections||[]).find(i=>i.inspection_type==='Internal');const identity=el('td',null,'asset-identity');identity.append(el('span',assetDisplayName(a),'asset-name'),el('span',[a.family,a.location_from,assetDisplayName(a)!==a.name?'Name missing · source row '+(a.source_row||'—'):''].filter(Boolean).join(' · '),'asset-context'));if(a.quality_status)identity.append(el('span',a.quality_status,'badge '+(a.quality_status==='Passed checks'?'upcoming':'review')));if(recentReconUpdates[a.id])identity.append(el('span','Updated by reconciliation','recon-updated-label'));if(confirmedReconHighlights[a.id])identity.append(el('span',confirmedReconHighlights[a.id].some(r=>Object.keys(r.changes||{}).length)?'Match confirmed · selected changes not applied':'Match confirmed · no pending changes','recon-pending-label'));tr.append(identity);
+ for(const [label,value] of [['Tag',a.tag_original||a.asset_number_original],['Source',a.source_sheet],['Service',a.service_status_original]]){
+  const cell=el('td',value||'—');cell.dataset.label=label;tr.append(cell);
+ }
+ for(const [label,inspection] of [['OSI next',osi],['Internal next',int]]){
+  const cell=el('td');cell.dataset.label=label;cell.append(inspectionBadge(inspection));tr.append(cell);
+ }
+ let td=el('td');let b=el('button','Open');b.setAttribute('aria-label','Open '+assetDisplayName(a));b.onclick=open;td.append(b);tr.append(td);body.append(tr)}if(!page.total){let row=el('tr'),cell=el('td',assets.length ? 'No assets match the current filters. Adjust or reset filters.' : 'Your register is empty. Import a workbook or create an asset to get started.','empty-state');cell.colSpan=8;row.append(cell);body.append(row)}assetPage=page.page;$('#page-info').textContent=`Page ${page.page} of ${page.pages}`;$('#page-prev').disabled=page.page===1;$('#page-next').disabled=page.page===page.pages;updateSelectionBar()}
 $('#search').addEventListener('input',()=>{
  assetPage=1;cancelRegisterSearch();
  registerSearchTimer=setTimeout(()=>{if(activeView==='assets')renderAssets()},180);
@@ -193,8 +276,125 @@ function yearlyRows(records,year,sheet,type,carry=false){
  return rows.sort((a,b)=>a[0].localeCompare(b[0]));
 }
 function yearlyOmissions(records,year,sheet,type,carry=false){const omissions=[];for(const asset of records){if(!active(asset)||(sheet&&(sheet==='__manual__'?!!asset.source_sheet:asset.source_sheet!==sheet)))continue;for(const inspection of asset.inspections||[]){if((!applicable(inspection)&&!scopeNeedsDecision(inspection))||(type&&inspection.inspection_type!==type))continue;const due=inspection.next_inspection_month;const reason=scopeNeedsDecision(inspection)?'Scope decision required':inspection.review_status==='Review'?'Needs review':!due?'No next month / scheduling condition':due<year+'-01'&&!carry?'Due before selected year; carry-over is off':due>year+'-12'?'Due after selected year':null;if(reason)omissions.push({asset_id:asset.id,name:asset.name,type:inspection.inspection_type,due:due||inspection.scheduling_condition||'',reason})}}return omissions}
-function yearlyExportContext(){const year=String($('#year').value),sheet=$('#year-sheet').value,type=$('#year-type').value,carry=$('#year-carry').checked;return {scope:`Year ${year}; source ${sheet||'all'}; type ${type||'all'}; earlier due months ${carry?'included':'excluded'}; generated ${new Date().toLocaleString()}`,omissions:yearlyOmissions(assets,year,sheet,type,carry)}}
-function renderYearly(){const rows=yearlyRows(assets,String($('#year').value),$('#year-sheet').value,$('#year-type').value,$('#year-carry').checked);let out=$('#yearly-list');const context=yearlyExportContext();out.replaceChildren(el('p',`${rows.length} scheduled inspections · ${context.omissions.length} omitted within the selected scope`),el('p',context.scope,'muted'));if(context.omissions.length){const details=el('details');details.append(el('summary','Inspect omitted inspections and reasons'));for(const omission of context.omissions)details.append(el('p',`${omission.name} · ${omission.type} · ${omission.due||'No next month'}: ${omission.reason}`));out.append(details)}let wrap=el('div',null,'table-wrap'),table=el('table'),head=el('thead'),heading=el('tr'),body=el('tbody');for(const title of ['Month','Asset','Inspection','Source sheet',''])heading.append(el('th',title));head.append(heading);table.append(head);const navigationRows=rows.map(([,asset,inspection])=>({assetId:asset.id,inspectionType:inspection.inspection_type}));for(const [index,[month,a,i]] of rows.entries()){let tr=el('tr');const open=()=>openEditor(a.id,{inspectionType:i.inspection_type,attentionNavigation:{rows:navigationRows,index,attention:false}});enableAssetRow(tr,a.id,open);for(const x of [month,assetDisplayName(a),i.inspection_type,a.source_sheet||'Manual'])tr.append(el('td',x));let td=el('td'),b=el('button','Open');b.onclick=open;td.append(b);tr.append(td);body.append(tr)}if(!rows.length){const tr=el('tr'),td=el('td','No inspections match this year and these filters.','empty-state');td.colSpan=5;tr.append(td);body.append(tr)}table.append(body);wrap.append(table);out.append(wrap)}$('#year').value=new Date().getFullYear();for(const id of ['year','year-sheet','year-type','year-carry'])$('#'+id).addEventListener('input',renderYearly);
+function yearlyExportContext(){
+ const year=$('#year').value,sheet=$('#year-sheet').value,type=$('#year-type').value,carry=$('#year-carry').checked;
+ const source=sheet==='__manual__'?'Manual':sheet||'All source sheets';
+ const scope=[year,source,type||'All inspection types',carry?'Earlier inspections included':'Earlier inspections excluded',new Date().toLocaleString()].join(' · ');
+ return {scope,omissions:yearlyOmissions(assets,year,sheet,type,carry)};
+}
+
+let yearPage=1;
+const yearPageSize=100;
+function yearlyDistribution(rows,year){
+ const counts=Array(12).fill(0);
+ let earlier=0;
+ for(const [month] of rows){
+  if(month<year+'-01')earlier++;
+  else counts[Number(month.slice(5))-1]++;
+ }
+ return {counts,earlier};
+}
+function renderYearly(printing=false){
+ const year=$('#year').value,out=$('#yearly-list');
+ const valid=/^\d{4}$/.test(year)&&Number(year)>=1900;
+ for(const id of ['year-csv','year-xlsx','print-year'])$('#'+id).disabled=!valid;
+ out.replaceChildren();
+ if(!valid){
+  out.append(el('p','Enter a four-digit planning year from 1900 to 9999.','error'));
+  return;
+ }
+ const rows=yearlyRows(assets,year,$('#year-sheet').value,$('#year-type').value,$('#year-carry').checked);
+ const {scope,omissions}=yearlyExportContext();
+ const {counts,earlier}=yearlyDistribution(rows,year);
+ const total=rows.length-earlier;
+ const caption=el('div',null,'plan-caption');
+ caption.append(el('h2',total.toLocaleString()+' scheduled in '+year+(earlier?' · '+earlier.toLocaleString()+' earlier':'')),el('span','Select a month to jump to its first inspection.'));
+ out.append(caption,el('p',scope,'print-scope'));
+ const months=el('div',null,'plan-months');
+ const maximum=Math.max(...counts,1);
+ let offset=earlier;
+ const page=paginateAssets(rows,yearPage,yearPageSize);
+ yearPage=page.page;
+ function jump(index){
+  yearPage=Math.floor(index/yearPageSize)+1;
+  renderYearly();
+  const row=$('#plan-row-'+index);
+  row.querySelector('button').focus({preventScroll:true});
+  row.scrollIntoView({block:'center'});
+ }
+ for(const [index,count] of counts.entries()){
+  const button=el('button',null,'secondary'),first=offset;
+  button.type='button';
+  button.disabled=!count;
+  const month=new Date(Number(year),index,1);
+  const bar=el('span',null,'month-volume');
+  bar.style.height=(count/maximum*100)+'%';
+  const shortMonth=el('span',month.toLocaleString('en',{month:'short'}));
+  shortMonth.setAttribute('aria-hidden','true');
+  const spokenMonth=month.toLocaleString('en',{month:'long'})+(count===1?' inspection':' inspections');
+  button.append(el('strong',count.toLocaleString()),bar,shortMonth,el('span',spokenMonth,'sr-only'));
+  button.onclick=()=>jump(first);
+  months.append(button);
+  offset+=count;
+ }
+ out.append(months);
+ if(omissions.length){
+  const details=el('details',null,'omitted-plan'),list=el('div');
+  details.append(el('summary',omissions.length.toLocaleString()+' outside the schedule · See reasons'),list);
+  let shown=0;
+  const more=el('button','Show more','secondary');
+  function appendOmissions(){
+   more.remove();
+   for(const item of omissions.slice(shown,shown+100)){
+    list.append(el('p',[item.name,item.type,item.due||'No next month',item.reason].join(' · ')));
+    shown++;
+   }
+   if(shown<omissions.length)list.append(more);
+  }
+  details.ontoggle=()=>{if(details.open&&!shown)appendOmissions()};
+  more.onclick=appendOmissions;
+  out.append(details);
+ }
+ if(page.pages>1&&!printing){
+  const pager=el('div',null,'pagination');
+  const previous=el('button','Previous','secondary'),next=el('button','Next','secondary');
+  previous.disabled=page.page===1;next.disabled=page.page===page.pages;
+  const range=el('span','Page '+page.page+' of '+page.pages+' · Printing and exports include all pages');
+  range.setAttribute('role','status');
+  previous.onclick=()=>jump((page.page-2)*yearPageSize);
+  next.onclick=()=>jump(page.page*yearPageSize);
+  pager.append(previous,range,next);
+  out.append(pager);
+ }
+ const wrap=el('div',null,'table-wrap'),table=el('table'),head=el('thead'),heading=el('tr'),body=el('tbody');
+ for(const title of ['Month','Asset','Inspection','Source sheet','Action'])heading.append(el('th',title));
+ head.append(heading);table.append(head);
+ const navigationRows=printing?[]:rows.map(([,asset,inspection])=>({assetId:asset.id,inspectionType:inspection.inspection_type}));
+ const start=printing?0:(page.page-1)*yearPageSize;
+ for(const [local,[month,asset,inspection]] of (printing?rows:page.rows).entries()){
+  const index=start+local,row=el('tr');
+  row.id='plan-row-'+index;
+  for(const text of [month,assetDisplayName(asset),inspection.inspection_type,asset.source_sheet||'Manual'])row.append(el('td',text));
+  if(!printing){
+   const open=()=>openEditor(asset.id,{inspectionType:inspection.inspection_type,attentionNavigation:{rows:navigationRows,index,attention:false}});
+   enableAssetRow(row,asset.id,open);
+   const cell=el('td'),button=el('button','Open');
+   button.setAttribute('aria-label','Open '+assetDisplayName(asset)+' · '+inspection.inspection_type);
+   button.onclick=open;cell.append(button);row.append(cell);
+  }
+  body.append(row);
+ }
+ if(!rows.length){
+  const row=el('tr'),cell=el('td','No scheduled inspections match this year and these filters.','empty-state');
+  cell.colSpan=5;row.append(cell);body.append(row);
+ }
+ table.append(body);wrap.append(table);out.append(wrap);
+}
+$('#year').value=new Date().getFullYear();
+for(const id of ['year','year-sheet','year-type','year-carry'])$('#'+id).addEventListener('input',()=>{yearPage=1;renderYearly()});
+window.addEventListener('beforeprint',()=>{if(activeView==='yearly')renderYearly(true)});
+window.addEventListener('afterprint',()=>{if(activeView==='yearly')renderYearly()});
+
 
 function monthEntry(label,value,onchange,id,trackDraft=false){
  const wrap=el('div',null,'month-entry'),control=el('div',null,'month-entry-control'),inputLabel=el('label',label,'month-entry-label'),input=el('input'),toggle=el('button','▦','month-picker-toggle'),hint=el('small','Type a month as YYYY-MM or pick a month. No day is recorded.','month-entry-hint'),error=el('small','','month-entry-error'),picker=el('div',null,'month-picker'),header=el('div',null,'month-picker-header'),previous=el('button','‹','month-picker-previous'),yearLabel=el('strong','','month-picker-year'),next=el('button','›','month-picker-next'),grid=el('div',null,'month-picker-grid');
@@ -216,7 +416,7 @@ function monthEntry(label,value,onchange,id,trackDraft=false){
 }
 function field(parent,label,value,onchange,multiline=false){const change=onchange;onchange=v=>{change(v);if(typeof scheduleReviewRefresh==='function')scheduleReviewRefresh()};const choices=/^Applicable/.test(label)?['','Yes','No']:/^Record status/.test(label)?['Active','Archived']:null;if(!multiline&&!choices&&/^(?:Last inspection month|Next inspection month|Condition review-by month)(?: \(YYYY-MM\))?$/i.test(label)){const month=monthEntry(label,value,onchange,undefined,true);parent.append(month.wrap);return month.label}let l=el('label',label),input=el(choices?'select':multiline?'textarea':'input');if(choices){for(const choice of [...choices,...(value&&!choices.includes(value)?[value]:[])]){const option=el('option',choice==='Review'?'Confirm scope (review required)':choice||'Choose applicability');option.value=choice;input.append(option)}}input.value=value??'';input.oninput=()=>{editorDirty=true;onchange(input.value);if(typeof persistEditorDraft==='function')persistEditorDraft()};l.append(input);parent.append(l);return l}
 function group(title){let g=el('div',null,'group');g.dataset.editorSection=['Identity and status','Location','Classification'].includes(title)?'0':/inspection/i.test(title)?'1':title==='Technical details'?'2':title.startsWith('Original source')?'4':'3';g.append(el('h3',title));let body=el('div',null,'field-grid');g.append(body);$('#fields').append(g);return body}
-async function openEditor(id,options={}){$('#recon-master-apply')?.remove();const generation=++editorGeneration;$('#save-asset').disabled=editorSavePending||(typeof attentionNavigationPending!=='undefined'&&attentionNavigationPending);$('#fields').inert=editorSavePending||(typeof attentionNavigationPending!=='undefined'&&attentionNavigationPending);const loaded=id?structuredClone(await api('/api/assets/'+encodeURIComponent(id))):{name:'',family:'Flowline',inspections:[{inspection_type:'OSI',applicable:'Yes',last_inspection_month:null,next_inspection_month:null}],technical_details:[],notes:[],record_status:'Active'};if(generation!==editorGeneration)return;if(options.discardPreviousDraft&&typeof discardEditorDraft==='function')discardEditorDraft();editorDirty=false;editorDrafts=new Set();editing=loaded;$('#draft-status').textContent='';if(typeof offerEditorDraft==='function')offerEditorDraft();const editor=editing;if(id){try{const reviewed=await api('/api/assets/review-preview',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(reviewPreviewPayload(editor))});if(generation!==editorGeneration||editing!==editor)return;applyReviewPreview(editor,reviewed)}catch(error){if(generation!==editorGeneration||editing!==editor)return;/* Saving still runs authoritative reconciliation. */}}$('#editor-title').textContent=id?assetDisplayName(editing):'New asset';$('#source').textContent=id?`Source: ${editing.source_sheet||'Manual'} · Row: ${editing.source_row||'—'} · ID: ${editing.id}`:'Enter a name and asset family.';$('#edit-error').textContent='';$('#fields').replaceChildren();const confirmedRows=options.reconciliationRows||confirmedReconHighlights[id]||[];let verification=null;if(id){try{verification=await api('/api/verification/'+encodeURIComponent(id));if(generation!==editorGeneration||editing!==editor)return}catch(error){if(generation!==editorGeneration||editing!==editor)return;$('#source').textContent+=' · Verification status unavailable';}}const editorIssues=(options.issue?[options.issue]:[]);if(options.issue){const notice=el('p',(options.issue.severity==='blocking'?'Blocking issue: ':'Warning: ')+options.issue.message,'editor-issue');notice.dataset.editorSection='0';notice.dataset.reviewRule=options.issue.rule_id||'';notice.dataset.reviewField=options.issue.field;$('#fields').append(notice)}let g=group('Identity and status');for(const [label,key] of [['Asset name','name'],['Asset family','family'],['Tag','tag_original'],['Asset number','asset_number_original'],['Location','location_from'],['Unit','unit_or_location_to'],['Field','field'],['Plant','plant'],['Group','source_group'],['Parent group','parent_group'],['Pack','pack_original'],['Oracle description','oracle_description'],['Service status','service_status_original'],['Record status (Active / Archived)','record_status']]){if(key==='location_from')g=group('Location');if(key==='source_group')g=group('Classification');const item=field(g,label,editing[key],v=>editing[key]=v);if(key==='name'||key==='family'){item.append(el('span',' Required','required-hint'));}decorateEditorField(item,key,verification,editorIssues,editing.version);if(key==='service_status_original'&&recentReconUpdates[id]?.asset?.[key]!==undefined&&recentReconUpdates[id].asset[key]===editing[key])markReconciliationField(item);if(key==='service_status_original')markPendingReconciliationField(item,confirmedRows,key)}let attentionGroup=null;for(const i of editing.inspections||[]){g=group(i.inspection_type+' inspection');if(options.attention&&i.inspection_type===options.inspectionType){attentionGroup=g.parentElement;attentionGroup.classList.add('inspection-attention-group');const issue=inspectionAttention(i),notice=el('div',null,'inspection-attention-notice');if(issue.kind==='review')notice.dataset.inspectionReview=i.inspection_type;notice.append(el('strong',issue.label),el('p',issue.detail));if(i.last_original)notice.append(el('p','Imported last inspection value: '+i.last_original));if(i.next_original)notice.append(el('p','Imported next inspection value: '+i.next_original));notice.append(el('p',issue.kind==='review'?'Correct the inspection fields, then save. Matching imported date warnings clear automatically.':'Check the scheduling condition and dates against the source, then save if you make changes.'));g.append(notice)}if(i.review_status==='Review'){const review=el('div');review.dataset.inspectionReview=i.inspection_type;review.append(el('p','Needs review: '+(i.review_reason||'Check the original data'),'error'));field(review,'Review status (clear after checking)',i.review_status,v=>i.review_status=v||null);g.append(review)}for(const [label,key] of [['Applicable (Yes / No)','applicable'],['Last inspection month (YYYY-MM)','last_inspection_month'],['Next inspection month (YYYY-MM)','next_inspection_month'],['Last inspection status','last_inspection_status'],['Scheduling condition','scheduling_condition'],['Condition review-by month','condition_review_by']]){const item=field(g,label,i[key],v=>i[key]=v||null);decorateEditorField(item,'inspections.'+i.inspection_type+'.'+key,verification,editorIssues,editing.version);if(recentReconUpdates[id]?.[i.inspection_type]?.[key]!==undefined&&recentReconUpdates[id][i.inspection_type][key]===i[key])markReconciliationField(item);markPendingReconciliationField(item,confirmedRows,key,i.inspection_type)}}if(!(editing.inspections||[]).some(i=>i.inspection_type==='Internal')){let b=el('button','Add internal inspection (tanks / vessels)');b.type='button';b.onclick=()=>{editorDirty=true;const i={inspection_type:'Internal',applicable:'Yes'};editing.inspections.push(i);let fields=group('Internal inspection');for(const [label,key] of [['Applicable (Yes / No)','applicable'],['Last inspection month (YYYY-MM)','last_inspection_month'],['Next inspection month (YYYY-MM)','next_inspection_month'],['Last inspection status','last_inspection_status'],['Scheduling condition','scheduling_condition'],['Condition review-by month','condition_review_by']])field(fields,label,i[key],v=>i[key]=v||null);b.remove();setupEditorTabs(1)};b.dataset.editorSection='1';$('#fields').append(b)}g=group('Technical details');if(!(editing.technical_details||[]).length)g.append(el('p','No technical details recorded.','muted'));for(const t of editing.technical_details||[]){const item=field(g,t.field_label,t.value,v=>t.value=v,true);decorateEditorField(item,'technical_details.'+t.field_id,verification,editorIssues,editing.version)}{const body=g;let b=el('button','Add technical field');b.type='button';b.className='secondary';b.onclick=()=>{editorDirty=true;let t={field_id:crypto.randomUUID(),field_label:'',value:''};editorDrafts.add(t.field_id);body.querySelector('.muted')?.remove();editing.technical_details??=[];editing.technical_details.push(t);field(body,'Field name','',v=>t.field_label=v);field(body,'Field value','',v=>t.value=v,true)};body.append(b)}g=group('Remarks and actions');for(const row of confirmedRows){for(const proposal of row.remarkPreviews||(row.changes?.remark?[{text:row.changes.remark,selected:!row.previewOnly}]:[])){const proposed=el('p',`${proposal.selected?'Selected remark, not applied':'Incoming remark for review, not applied'} · plan row ${row.row}: ${proposal.text}`,'recon-pending-field recon-pending-remark');g.append(proposed)}}if(!(editing.notes||[]).length)g.append(el('p','No remarks recorded.','muted'));const recentRemarks=new Set([...(recentReconUpdates[id]?.asset?.remarks||[]),recentReconUpdates[id]?.asset?.remark].filter(value=>value!==undefined));for(const [index,n] of (editing.notes||[]).entries()){const item=field(g,n.note_type,n.note_text,v=>n.note_text=v,true);decorateEditorField(item,'notes.'+n.note_id,verification,editorIssues,editing.version);if(recentRemarks.has(n.note_text))markReconciliationField(item)}{const body=g;let b=el('button','Add remark');b.type='button';b.className='secondary';b.onclick=()=>{editorDirty=true;let n={note_id:crypto.randomUUID(),note_type:'Remark',note_text:''};editorDrafts.add(n.note_id);body.querySelector('.muted')?.remove();editing.notes??=[];editing.notes.push(n);field(body,'Remark','',v=>n.note_text=v,true)};body.append(b)}if((editing.review_items||[]).some(item=>item.review_status==='Review')){g=group('Review items');g.parentElement.dataset.reviewItemsGroup='true';for(const [reviewIndex,item] of (editing.review_items||[]).entries()){if(item.review_status!=='Review')continue;let label=[item.field,item.reason,item.original_value].filter(Boolean).join(' · ');(()=>{const control=field(g,label||'Review item',item.review_status,v=>item.review_status=v);control.dataset.reviewIndex=String(reviewIndex);if(item.review_status==='Review')markFieldState(control,'review')})()}}if((editing.source_cells||[]).length){g=group('Original source values (read only)');for(const c of editing.source_cells){let p=el('p',`${c.source_sheet||''} ${c.source_cell||''}: ${c.original_value??''}`);g.append(p)}}if(!options.reconciliationRows&&(recentReconUpdates[id]||confirmedRows.length)){const note=el('p',confirmedRows.some(r=>Object.keys(r.changes||{}).length)?'Confirmed match: selected values are highlighted as not applied. The fields show current master values.':'Reconciliation match confirmed. No selected changes are awaiting application.','recon-editor-note');$('#fields').prepend(note);note.dataset.editorSection='0'}if(id&&typeof openVerification==='function'){const verify=el('button','Review verification','secondary');verify.type='button';verify.dataset.editorSection='0';verify.onclick=()=>{if(editorDirty){$('#edit-error').textContent='Save or discard your edits before verifying saved values.';return}$('#editor').close();openVerification(id)};$('#fields').prepend(verify)}if(options.reconciliationRows){const back=el('button','Back to reconciliation','secondary');back.type='button';back.dataset.editorSection='1';back.onclick=()=>{if(editorDirty&&!confirm('Discard unsaved edits and return to reconciliation?'))return;$('#editor').close();show('reconciliation');renderRecon()};const notice=el('p','Reconciliation preview: highlighted fields show proposed values alongside the current master values. Review and apply the proposals here or from the reconciliation batch.'+(options.reconciliationRows.some(row=>row.completion_status!=='done')?' Incoming inspection is not marked done; date updates remain blocked.':''),'recon-editor-note');notice.dataset.editorSection='1';$('#fields').prepend(back,notice)}if(options.reconciliationAction)options.reconciliationAction($('#fields'),editing);setupEditorTabs(options.attention||options.reconciliationRows?1:0);attentionNavigation=options.attentionNavigation||null;updateAttentionNavigation();if(!$('#editor').open)$('#editor').showModal();if(attentionGroup)attentionGroup.scrollIntoView({block:'start'});return true}
+async function openEditor(id,options={}){$('#recon-master-apply')?.remove();const generation=++editorGeneration;$('#save-asset').disabled=editorSavePending||(typeof attentionNavigationPending!=='undefined'&&attentionNavigationPending);$('#fields').inert=editorSavePending||(typeof attentionNavigationPending!=='undefined'&&attentionNavigationPending);const loaded=id?structuredClone(await api('/api/assets/'+encodeURIComponent(id))):{name:'',family:'Flowline',inspections:[{inspection_type:'OSI',applicable:'Yes',last_inspection_month:null,next_inspection_month:null}],technical_details:[],notes:[],record_status:'Active'};if(generation!==editorGeneration)return;if(options.discardPreviousDraft&&typeof discardEditorDraft==='function')discardEditorDraft();editorDirty=false;editorDrafts=new Set();editing=loaded;$('#draft-status').textContent='';if(typeof offerEditorDraft==='function')offerEditorDraft();const editor=editing;if(id){try{const reviewed=await api('/api/assets/review-preview',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(reviewPreviewPayload(editor))});if(generation!==editorGeneration||editing!==editor)return;applyReviewPreview(editor,reviewed)}catch(error){if(generation!==editorGeneration||editing!==editor)return;/* Saving still runs authoritative reconciliation. */}}$('#editor-title').textContent=id?assetDisplayName(editing):'New asset';$('#source').textContent=id?`Source: ${editing.source_sheet||'Manual'} · Row: ${editing.source_row||'—'} · ID: ${editing.id}`:'Enter a name and asset family.';$('#edit-error').textContent='';$('#fields').replaceChildren();const confirmedRows=options.reconciliationRows||confirmedReconHighlights[id]||[];let verification=null;if(id){try{verification=await api('/api/verification/'+encodeURIComponent(id));if(generation!==editorGeneration||editing!==editor)return}catch(error){if(generation!==editorGeneration||editing!==editor)return;$('#source').textContent+=' · Verification status unavailable';}}const initialTab=editorStartTab(options);const editorIssues=(options.issue?[options.issue]:[]);if(options.issue){const notice=el('p',(options.issue.severity==='blocking'?'Blocking issue: ':'Warning: ')+options.issue.message,'editor-issue');notice.dataset.editorSection=String(initialTab);notice.dataset.reviewRule=options.issue.rule_id||'';notice.dataset.reviewField=options.issue.field;$('#fields').append(notice)}let g=group('Identity and status');for(const [label,key] of [['Asset name','name'],['Asset family','family'],['Tag','tag_original'],['Asset number','asset_number_original'],['Location','location_from'],['Unit','unit_or_location_to'],['Field','field'],['Plant','plant'],['Group','source_group'],['Parent group','parent_group'],['Pack','pack_original'],['Oracle description','oracle_description'],['Service status','service_status_original'],['Record status (Active / Archived)','record_status']]){if(key==='location_from')g=group('Location');if(key==='source_group')g=group('Classification');const item=field(g,label,editing[key],v=>editing[key]=v);if(key==='name'||key==='family'){item.append(el('span',' Required','required-hint'));}decorateEditorField(item,key,verification,editorIssues,editing.version);if(key==='service_status_original'&&recentReconUpdates[id]?.asset?.[key]!==undefined&&recentReconUpdates[id].asset[key]===editing[key])markReconciliationField(item);if(key==='service_status_original')markPendingReconciliationField(item,confirmedRows,key)}let attentionGroup=null;for(const i of editing.inspections||[]){g=group(i.inspection_type+' inspection');if(i.inspection_type===options.inspectionType||options.issue?.field?.startsWith('inspections.'+i.inspection_type+'.'))attentionGroup=g.parentElement;if(options.attention&&i.inspection_type===options.inspectionType){attentionGroup.classList.add('inspection-attention-group');const issue=inspectionAttention(i),notice=el('div',null,'inspection-attention-notice');if(issue.kind==='review')notice.dataset.inspectionReview=i.inspection_type;notice.append(el('strong',issue.label),el('p',issue.detail));if(i.last_original)notice.append(el('p','Imported last inspection value: '+i.last_original));if(i.next_original)notice.append(el('p','Imported next inspection value: '+i.next_original));notice.append(el('p',issue.kind==='review'?'Correct the inspection fields, then save. Matching imported date warnings clear automatically.':'Check the scheduling condition and dates against the source, then save if you make changes.'));g.append(notice)}if(i.review_status==='Review'){const review=el('div');review.dataset.inspectionReview=i.inspection_type;review.append(el('p','Needs review: '+(i.review_reason||'Check the original data'),'error'));field(review,'Review status (clear after checking)',i.review_status,v=>i.review_status=v||null);g.append(review)}for(const [label,key] of [['Applicable (Yes / No)','applicable'],['Last inspection month (YYYY-MM)','last_inspection_month'],['Next inspection month (YYYY-MM)','next_inspection_month'],['Last inspection status','last_inspection_status'],['Scheduling condition','scheduling_condition'],['Condition review-by month','condition_review_by']]){const item=field(g,label,i[key],v=>i[key]=v||null);decorateEditorField(item,'inspections.'+i.inspection_type+'.'+key,verification,editorIssues,editing.version);if(recentReconUpdates[id]?.[i.inspection_type]?.[key]!==undefined&&recentReconUpdates[id][i.inspection_type][key]===i[key])markReconciliationField(item);markPendingReconciliationField(item,confirmedRows,key,i.inspection_type)}}if(!(editing.inspections||[]).some(i=>i.inspection_type==='Internal')){let b=el('button','Add internal inspection (tanks / vessels)');b.type='button';b.onclick=()=>{editorDirty=true;const i={inspection_type:'Internal',applicable:'Yes'};editing.inspections.push(i);let fields=group('Internal inspection');for(const [label,key] of [['Applicable (Yes / No)','applicable'],['Last inspection month (YYYY-MM)','last_inspection_month'],['Next inspection month (YYYY-MM)','next_inspection_month'],['Last inspection status','last_inspection_status'],['Scheduling condition','scheduling_condition'],['Condition review-by month','condition_review_by']])field(fields,label,i[key],v=>i[key]=v||null);b.remove();setupEditorTabs(1)};b.dataset.editorSection='1';$('#fields').append(b)}g=group('Technical details');if(!(editing.technical_details||[]).length)g.append(el('p','No technical details recorded.','muted'));for(const t of editing.technical_details||[]){const item=field(g,t.field_label,t.value,v=>t.value=v,true);decorateEditorField(item,'technical_details.'+t.field_id,verification,editorIssues,editing.version)}{const body=g;let b=el('button','Add technical field');b.type='button';b.className='secondary';b.onclick=()=>{editorDirty=true;let t={field_id:crypto.randomUUID(),field_label:'',value:''};editorDrafts.add(t.field_id);body.querySelector('.muted')?.remove();editing.technical_details??=[];editing.technical_details.push(t);field(body,'Field name','',v=>t.field_label=v);field(body,'Field value','',v=>t.value=v,true)};body.append(b)}g=group('Remarks and actions');for(const row of confirmedRows){for(const proposal of row.remarkPreviews||(row.changes?.remark?[{text:row.changes.remark,selected:!row.previewOnly}]:[])){const proposed=el('p',`${proposal.selected?'Selected remark, not applied':'Incoming remark for review, not applied'} · plan row ${row.row}: ${proposal.text}`,'recon-pending-field recon-pending-remark');g.append(proposed)}}if(!(editing.notes||[]).length)g.append(el('p','No remarks recorded.','muted'));const recentRemarks=new Set([...(recentReconUpdates[id]?.asset?.remarks||[]),recentReconUpdates[id]?.asset?.remark].filter(value=>value!==undefined));for(const [index,n] of (editing.notes||[]).entries()){const item=field(g,n.note_type,n.note_text,v=>n.note_text=v,true);decorateEditorField(item,'notes.'+n.note_id,verification,editorIssues,editing.version);if(recentRemarks.has(n.note_text))markReconciliationField(item)}{const body=g;let b=el('button','Add remark');b.type='button';b.className='secondary';b.onclick=()=>{editorDirty=true;let n={note_id:crypto.randomUUID(),note_type:'Remark',note_text:''};editorDrafts.add(n.note_id);body.querySelector('.muted')?.remove();editing.notes??=[];editing.notes.push(n);field(body,'Remark','',v=>n.note_text=v,true)};body.append(b)}if((editing.review_items||[]).some(item=>item.review_status==='Review')){g=group('Review items');g.parentElement.dataset.reviewItemsGroup='true';for(const [reviewIndex,item] of (editing.review_items||[]).entries()){if(item.review_status!=='Review')continue;let label=[item.field,item.reason,item.original_value].filter(Boolean).join(' · ');(()=>{const control=field(g,label||'Review item',item.review_status,v=>item.review_status=v);control.dataset.reviewIndex=String(reviewIndex);if(item.review_status==='Review')markFieldState(control,'review')})()}}if((editing.source_cells||[]).length){g=group('Original source values (read only)');for(const c of editing.source_cells){let p=el('p',`${c.source_sheet||''} ${c.source_cell||''}: ${c.original_value??''}`);g.append(p)}}if(!options.reconciliationRows&&(recentReconUpdates[id]||confirmedRows.length)){const note=el('p',confirmedRows.some(r=>Object.keys(r.changes||{}).length)?'Confirmed match: selected values are highlighted as not applied. The fields show current master values.':'Reconciliation match confirmed. No selected changes are awaiting application.','recon-editor-note');$('#fields').prepend(note);note.dataset.editorSection='0'}if(id&&typeof openVerification==='function'){const verify=el('button','Review verification','secondary');verify.type='button';verify.dataset.editorSection='0';verify.onclick=()=>{if(editorDirty){$('#edit-error').textContent='Save or discard your edits before verifying saved values.';return}$('#editor').close();openVerification(id)};$('#fields').prepend(verify)}if(options.reconciliationRows){const back=el('button','Back to reconciliation','secondary');back.type='button';back.dataset.editorSection='1';back.onclick=()=>{if(editorDirty&&!confirm('Discard unsaved edits and return to reconciliation?'))return;$('#editor').close();show('reconciliation');renderRecon()};const notice=el('p','Reconciliation preview: highlighted fields show proposed values alongside the current master values. Review and apply the proposals here or from the reconciliation batch.'+(options.reconciliationRows.some(row=>row.completion_status!=='done')?' Incoming inspection is not marked done; date updates remain blocked.':''),'recon-editor-note');notice.dataset.editorSection='1';$('#fields').prepend(back,notice)}if(options.reconciliationAction)options.reconciliationAction($('#fields'),editing);setupEditorTabs(initialTab);attentionNavigation=options.attentionNavigation||null;updateAttentionNavigation();if(!$('#editor').open)$('#editor').showModal();if(attentionGroup)attentionGroup.scrollIntoView({block:'nearest'});return true}
 function updateAttentionNavigation(){
  const panel=$('#attention-navigation');panel.hidden=!attentionNavigation;
  const saveNext=$('#save-next');if(saveNext)saveNext.hidden=!attentionNavigation;
@@ -248,7 +448,7 @@ $('#attention-previous').onclick=()=>navigateAttentionEntry(-1);
 $('#attention-next').onclick=()=>navigateAttentionEntry(1);
 $('#editor').addEventListener('keydown',event=>{if(!attentionNavigation)return;const direction=attentionShortcutDirection(event);if(direction){event.preventDefault();navigateAttentionEntry(direction)}});
 $('#close').onclick=()=>{if(!editorDirty||confirm('Discard unsaved changes?')){if(typeof discardEditorDraft==='function')discardEditorDraft();$('#editor').close()}};$('#editor').addEventListener('cancel',e=>{if(editorDirty&&!confirm('Discard unsaved changes?'))e.preventDefault();else if(typeof discardEditorDraft==='function')discardEditorDraft()});$('#editor').addEventListener('close',()=>{editorGeneration++;editorDirty=false;attentionNavigation=null});window.addEventListener('beforeunload',e=>{if(editorDirty){e.preventDefault();e.returnValue=''}});$('#add').onclick=()=>openEditor(null);
-$('#form').onsubmit=async e=>{e.preventDefault();if(editorSavePending||(typeof attentionNavigationPending!=='undefined'&&attentionNavigationPending))return;const nav=typeof attentionNavigation!=='undefined'?attentionNavigation:null,wantsNext=e.submitter?.id==='save-next';if(wantsNext&&(!nav||nav.index>=nav.rows.length-1))return;editorSavePending=true;$('#save-asset').disabled=true;$('#fields').inert=true;if(typeof updateAttentionNavigation==='function')updateAttentionNavigation();const editor=editing,generation=editorGeneration;const current=()=>editorGeneration===generation&&editing===editor;try{if(!editor.name?.trim()||!editor.family?.trim())throw Error('Asset name and family are required.');const payload=prepareAssetForSave(editor,editorDrafts);const saved=editor.id?await api('/api/assets/'+encodeURIComponent(editor.id),{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({asset:payload,version:editor.version})}):await api('/api/assets',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});const completedHere=current();if(completedHere){if(typeof discardEditorDraft==='function')discardEditorDraft();editorDirty=false;if(saved?.version!==undefined)editor.version=saved.version;if(wantsNext){const navigation={...nav,index:nav.index+1},item=navigation.rows[navigation.index];try{await openEditor(item.assetId,{inspectionType:item.inspectionType,issue:item.issue,attention:navigation.attention!==false,attentionNavigation:navigation})}catch(error){$('#edit-error').textContent='Saved, but the next entry could not be opened: '+error.message}}else $('#editor').close()}await load();renderAssets();if(typeof loadQuality==='function'&&!$('#quality').hidden)await loadQuality();if(completedHere&&editing===editor&&!$('#editor').open)message('Asset saved. Data-quality checks will reassess the saved values; manual verification remains optional.')}catch(err){if(current())$('#edit-error').textContent=err.message}finally{editorSavePending=false;$('#save-asset').disabled=false;$('#fields').inert=false;if(typeof updateAttentionNavigation==='function')updateAttentionNavigation()}};
+$('#form').onsubmit=async e=>{e.preventDefault();if(editorSavePending||(typeof attentionNavigationPending!=='undefined'&&attentionNavigationPending))return;const nav=typeof attentionNavigation!=='undefined'?attentionNavigation:null,wantsNext=e.submitter?.id==='save-next';if(wantsNext&&(!nav||nav.index>=nav.rows.length-1))return;editorSavePending=true;$('#save-asset').disabled=true;$('#fields').inert=true;if(typeof updateAttentionNavigation==='function')updateAttentionNavigation();const editor=editing,generation=editorGeneration;const current=()=>editorGeneration===generation&&editing===editor;try{if(!editor.name?.trim()||!editor.family?.trim())throw Error('Asset name and family are required.');const payload=prepareAssetForSave(editor,editorDrafts);const saved=editor.id?await api('/api/assets/'+encodeURIComponent(editor.id),{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({asset:payload,version:editor.version})}):await api('/api/assets',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});const completedHere=current();if(completedHere){if(typeof discardEditorDraft==='function')discardEditorDraft();editorDirty=false;if(saved?.version!==undefined)editor.version=saved.version;if(wantsNext){const navigation={...nav,index:nav.index+1},item=navigation.rows[navigation.index];try{await openEditor(item.assetId,{inspectionType:item.inspectionType,issue:item.issue,attention:navigation.attention!==false,attentionNavigation:navigation})}catch(error){$('#edit-error').textContent='Saved, but the next entry could not be opened: '+error.message}}else $('#editor').close()}await load();if(typeof activeView==='undefined'||activeView==='assets')renderAssets();if(typeof loadQuality==='function'&&!$('#quality').hidden)await loadQuality();if(completedHere&&editing===editor&&!$('#editor').open)message('Asset saved. Data-quality checks will reassess the saved values; manual verification remains optional.')}catch(err){if(current())$('#edit-error').textContent=err.message}finally{editorSavePending=false;$('#save-asset').disabled=false;$('#fields').inert=false;if(typeof updateAttentionNavigation==='function')updateAttentionNavigation()}};
 let importFile=null, importInfo=null, importSelection=new Set(), importGeneration=0, importBusy=false;
 let importReview={token:null,conflicts:[],decisions:new Map(),dirty:new Set(),partial:false};
 function importSelectionNames(){return importInfo?.format==='legacy'?importInfo.sheets.filter(s=>importSelection.has(s.name)).map(s=>s.name):null}
@@ -256,6 +456,7 @@ function importResponseIsCurrent(generation,file){return generation===importGene
 function invalidateImportPreview(){importGeneration++;previewToken=null;importBusy=false;importReview={token:null,conflicts:[],decisions:new Map(),dirty:new Set(),partial:false};$('#apply').hidden=true;$('#import-result').replaceChildren();const status=$('#import-work-status');if(status)status.textContent='';const ready=$('#import-apply-readiness');if(ready)ready.textContent=''}
 function selectedImportMode(){return $('#import-mode-replace').checked?'replace':'merge'}
 function updateImportMode(){
+ $('#import-options').hidden=!importInfo&&!importReview.token;
  const legacy=importInfo?.format==='legacy',excluded=legacy&&importSelection.size<importInfo.sheets.length;
  const partial=excluded||!!importReview.partial,replace=$('#import-mode-replace');
  const replaceBlocked=(!importInfo&&!importReview.token)||partial;
@@ -300,8 +501,9 @@ async function inspectImportFile(){
  invalidateImportPreview();importFile=$('#file').files[0]||null;importInfo=null;importSelection.clear();renderImportSheets();message('');
  $('#import-file-status').textContent='';$('#import-work-status').textContent='';if(!importFile)return;
  const file=importFile,generation=importGeneration;importBusy=true;$('#preview').disabled=true;$('#import-file-status').textContent='Reading workbook tabs…';
- try{const info=await api('/api/import/inspect',{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:await file.arrayBuffer()});if(!importResponseIsCurrent(generation,file))return;importInfo=info;importSelection=defaultImportSelection(info);$('#import-file-status').textContent=info.format==='legacy'?(importSelection.size?'Cleaned asset tabs selected. Reference-only and unsupported tabs are unchecked.':'No recognized asset tabs found. Nothing is selected.'):'Cleaned workbook recognized. Its linked tables are imported together.';importBusy=false;renderImportSheets()}
- catch(err){if(importResponseIsCurrent(generation,file)){$('#import-file-status').textContent='';importBusy=false;message(err.message,true);renderImportSheets()}}
+ if(typeof renderImportProgress==='function')renderImportProgress();
+ try{const info=await api('/api/import/inspect',{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:await file.arrayBuffer()});if(!importResponseIsCurrent(generation,file))return;$('#staged-imports').replaceChildren();importInfo=info;importSelection=defaultImportSelection(info);$('#import-file-status').textContent=info.format==='legacy'?(importSelection.size?'Recognized asset tabs selected. Reference-only and unsupported tabs are unchecked.':'No recognized asset tabs found. Nothing is selected.'):'Cleaned workbook recognized. Its linked tables are imported together.';importBusy=false;renderImportSheets()}
+ catch(err){if(importResponseIsCurrent(generation,file)){$('#import-file-status').textContent='Select a supported workbook to try again.';importBusy=false;message(err.message,true);renderImportSheets();if(typeof loadStagedImports==='function')loadStagedImports()}}
 }
 $('#file').onchange=inspectImportFile;
 async function previewImportFile(){
@@ -346,6 +548,7 @@ $('#import-confirm-apply').onclick=async()=>{
   importFeedback(reason||'The preview changed. Review it again before applying.',true);return;
  }
  importCommitPending=true;
+ if(typeof renderImportProgress==='function')renderImportProgress();
  const controls=['file','preview','apply','import-select-all','import-deselect-all','import-mode-merge','import-mode-replace']
   .map(id=>$('#'+id)).filter(Boolean).map(control=>[control,control.disabled]);
  for(const [control] of controls)control.disabled=true;
@@ -357,7 +560,7 @@ $('#import-confirm-apply').onclick=async()=>{
   resetImportState();
   await load();
   if(activeView==='import')show('dashboard');
-  message('Imported '+applied.imported+' assets.');
+  message('Imported '+applied.imported+(applied.imported===1?' asset.':' assets.'));
  }catch(err){
   const detail=applied?'Import saved, but the view could not refresh. Reload to see the saved records. '+err.message:err.message;
   importFeedback(detail,true);message(detail,true);
@@ -370,28 +573,59 @@ $('#import-confirm-apply').onclick=async()=>{
  }
 };
 
-$('#backup').onclick=async()=>{try{let r=await api('/api/backup',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});message('Backup saved: '+r.path);await loadBackups()}catch(err){message(err.message,true)}};
+$('#backup').onclick=async()=>{
+ const button=$('#backup'),label=button.textContent;
+ button.disabled=true;button.textContent='Creating backup…';
+ try{
+  const result=await api('/api/backup',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+  const warning=result.warning||(!result.independent_success?'No recovery copy was saved. Check Data & backups → Backups.':'');
+  message('Local backup saved to '+result.path+'. '+(warning||'Recovery copy saved.'),!!warning);
+  await Promise.all([loadBackups(),loadBackupStatus()]);
+ }catch(err){message(err.message,true)}
+ finally{button.disabled=false;button.textContent=label}
+};
 function exportAssets(list,filename){let rows=[['Asset ID','Asset','Tag','Source','Service','OSI next','Internal next']];for(const a of list){let osi=(a.inspections||[]).find(i=>i.inspection_type==='OSI'),internal=(a.inspections||[]).find(i=>i.inspection_type==='Internal');rows.push([a.id,a.name,a.tag_original,a.source_sheet,a.service_status_original,osi?due(osi):'',internal?due(internal):''])}const csv=rows.map(r=>r.map(x=>{let v=String(x??'');if(/^\s*[=+\-@]/.test(v))v="'"+v;return '"'+v.replaceAll('"','""')+'"'}).join(',')).join('\r\n');let url=URL.createObjectURL(new Blob(['\ufeff',csv],{type:'text/csv;charset=utf-8'}));let link=el('a');link.href=url;link.download=filename;link.click();setTimeout(()=>URL.revokeObjectURL(url),1000)}
-$('#csv').onclick=()=>exportAssets(assets.filter(matches),'inspection-assets.csv');
+$('#csv').onclick=async()=>{
+ const button=$('#csv');button.disabled=true;
+ try{
+  const result=await api('/api/register/export',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(registerFilters())});
+  exportAssets(result.rows,'inspection-assets.csv');
+ }catch(error){message(error.message,true)}
+ finally{button.disabled=false}
+};
 $('#export-selected').onclick=()=>exportAssets(selectedAssetRows(assets,selectedAssets),'inspection-assets-selected.csv');
 $('#clear-selected').onclick=()=>{selectedAssets.clear();renderAssets()};
 $('#select-visible').onchange=e=>{setVisibleAssetSelection(e.target.checked);renderAssets()};
-document.querySelector('[data-view="dashboard"]')?.classList.add('active');
+const dashboardButton=document.querySelector('[data-view="dashboard"]');
+dashboardButton?.classList.add('active');
+dashboardButton?.setAttribute('aria-current','page');
 const registerSort={key:'',descending:false};
 const initialLoad=load().then(()=>{
- if(typeof location!=='undefined' && location.hash && activeView==='dashboard') restoreView();
+ if(typeof location!=='undefined' && location.hash && activeView==='dashboard') return restoreView();
  if(activeView==='assets')return renderAssets();
  if(activeView==='yearly')renderYearly();
-}).catch(err=>{message(err.message,true);throw err});
+}).catch(err=>{
+ $('#dashboard-loading').textContent='Could not load the register. Reload this page to try again.';
+ message(err.message,true);throw err;
+});
 
 $('#export').onclick=async()=>{try{const r=await fetch('/api/export');if(!r.ok)throw Error('Unable to export workbook');let url=URL.createObjectURL(await r.blob());let link=el('a');link.href=url;link.download='inspection-plan.xlsx';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000)}catch(err){message(err.message,true)}};
 $('#restore').onclick=async()=>{let f=$('#restore-file').files[0];if(!f)return message('Select a database backup first.',true);if(!confirm('Restore this backup? Current records will be replaced. A safety backup will be created first.'))return;try{const result=await api('/api/restore',{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:await f.arrayBuffer()});selectedAssets.clear();resetImportState();await load();show('dashboard');showRestoreWarning(result.warning);message('Database backup restored. A safety backup was saved.')}catch(err){message(err.message,true)}};
 
 $('#print-year').onclick=()=>window.print();
-$('#year-xlsx').onclick=async()=>{try{const year=String($('#year').value),response=await fetch('/api/excel/export',{method:'POST',headers:requestHeaders({'Content-Type':'application/json'}),body:JSON.stringify({mode:'annual',options:{year,source_sheet:$('#year-sheet').value,inspection_type:$('#year-type').value,include_overdue:$('#year-carry').checked}})});if(!response.ok){const error=await response.json();throw Error(error.error||'Unable to export yearly plan')}const url=URL.createObjectURL(await response.blob()),link=el('a');link.href=url;link.download=`inspection-plan-${year}.xlsx`;link.click();setTimeout(()=>URL.revokeObjectURL(url),1000)}catch(err){message(err.message,true)}};
+$('#year-xlsx').onclick=async()=>{try{const year=String($('#year').value),response=await fetch('/api/excel/export',{method:'POST',headers:requestHeaders({'Content-Type':'application/json'}),body:JSON.stringify({mode:'annual',options:{year,source_sheet:$('#year-sheet').value,inspection_type:$('#year-type').value,include_overdue:false,include_prior:$('#year-carry').checked}})});if(!response.ok){const error=await response.json();throw Error(error.error||'Unable to export yearly plan')}const url=URL.createObjectURL(await response.blob()),link=el('a');link.href=url;link.download=`inspection-plan-${year}.xlsx`;link.click();setTimeout(()=>URL.revokeObjectURL(url),1000)}catch(err){message(err.message,true)}};
 $('#year-csv').onclick=()=>{const context=yearlyExportContext();const year=String($('#year').value),rows=[['Export scope',context.scope,'',''],['Month','Asset','Inspection','Source sheet'],...yearlyRows(assets,year,$('#year-sheet').value,$('#year-type').value,$('#year-carry').checked).map(([month,a,i])=>[month,assetDisplayName(a),i.inspection_type,a.source_sheet||'']),[],['Omitted inspections','Asset / ID','Inspection / month','Reason'],...context.omissions.map(i=>['Omitted',i.name+' / '+i.asset_id,i.type+' / '+i.due,i.reason])];const csv=rows.map(r=>r.map(x=>{let v=String(x??'');if(/^\s*[=+\-@]/.test(v))v="'"+v;return '"'+v.replaceAll('"','""')+'"'}).join(',')).join('\r\n');let url=URL.createObjectURL(new Blob(['\ufeff',csv],{type:'text/csv;charset=utf-8'}));let link=el('a');link.href=url;link.download=`inspection-plan-${year}.csv`;link.click();setTimeout(()=>URL.revokeObjectURL(url),1000)};
 
 // Tabs only change presentation: the existing fields retain their values and handlers.
+function editorStartTab(options){
+ if(options.inspectionType||options.attention||options.reconciliationRows)return 1;
+ const field=(options.issue?.field||'').split('.')[0];
+ if(field==='inspections')return 1;
+ if(field==='technical_details')return 2;
+ if(field==='notes'||field==='review_items')return 3;
+ if(field==='source_archive')return 4;
+ return 0;
+}
 function setupEditorTabs(initial=0){
  const tabs=$('#editor-tabs');tabs.replaceChildren();
  const groups=[...$('#fields').children];
@@ -400,9 +634,16 @@ function setupEditorTabs(initial=0){
  const available=labels.map((label,index)=>({label,index})).filter(({index})=>groups.some(g=>category(g)===index));
  function activate(index,focus=false){for(const g of groups)g.hidden=category(g)!==index;$('#fields').setAttribute('role','tabpanel');$('#fields').setAttribute('aria-labelledby','editor-tab-'+index);for(const b of tabs.children){const selected=Number(b.dataset.section)===index;b.setAttribute('aria-selected',String(selected));b.tabIndex=selected?0:-1;if(selected&&focus)b.focus()}}
  for(const {label,index} of available){const b=el('button',label);b.type='button';b.dataset.section=index;if(groups.some(g=>category(g)===index&&g.querySelector('.recon-updated-field, .recon-pending-field')))b.append(el('span',' • Review','recon-tab-mark'));b.id='editor-tab-'+index;b.setAttribute('role','tab');b.setAttribute('aria-controls','fields');b.onclick=()=>activate(index);b.onkeydown=e=>{const keys=['ArrowLeft','ArrowRight','Home','End'];if(!keys.includes(e.key))return;e.preventDefault();const current=available.findIndex(x=>x.index===Number(tabs.querySelector('[aria-selected="true"]').dataset.section));const next=e.key==='Home'?0:e.key==='End'?available.length-1:(current+(e.key==='ArrowRight'?1:-1)+available.length)%available.length;activate(available[next].index,true)};tabs.append(b)}
- activate(initial);
+ activate(available.some(item=>item.index===initial)?initial:0);
 }
-$('#reset-filters').onclick=()=>{onlyRecentRecon=false;onlyConfirmedRecon=false;for(const id of ['search','sheet','family','service','due-filter','review-filter','group-assets'])$('#'+id).value='';$('#status').value='active';assetPage=1;renderAssets()};
+function resetRegisterFilters(search=''){
+ onlyRecentRecon=onlyConfirmedRecon=false;
+ for(const id of ['sheet','family','service','due-filter','review-filter','group-assets'])$('#'+id).value='';
+ $('#search').value=search;
+ $('#status').value='active';
+ assetPage=1;
+}
+$('#reset-filters').onclick=()=>{resetRegisterFilters();renderAssets()};
 
 function prepareAssetForSave(asset,drafts){
  const payload=structuredClone(asset);
@@ -420,7 +661,7 @@ function assetDisplayName(a){
 
 function selectedAssetRows(records,ids){return records.filter(a=>ids.has(a.id))}
 function setVisibleAssetSelection(checked,rows=visibleAssetRows()){for(const asset of rows){if(checked)selectedAssets.add(asset.id);else selectedAssets.delete(asset.id)}}
-function updateSelectionBar(){const visible=visibleAssetRows();const selected=visible.filter(a=>selectedAssets.has(a.id)).length;const check=$('#select-visible');check.checked=visible.length>0&&selected===visible.length;check.indeterminate=selected>0&&selected<visible.length;$('#selection-count').textContent=`${selectedAssets.size} selected`;$('#selection-bar').hidden=selectedAssets.size===0;$('#verify-selected').disabled=selectedAssets.size===0;}
+function updateSelectionBar(){const visible=visibleAssetRows();const selected=visible.filter(a=>selectedAssets.has(a.id)).length;const check=$('#select-visible');check.checked=visible.length>0&&selected===visible.length;check.indeterminate=selected>0&&selected<visible.length;$('#selection-count').textContent=`${selectedAssets.size} selected`;$('#selection-bar').hidden=selectedAssets.size===0;$('#verify-selected').disabled=selectedAssets.size===0||$('#verify-selected').ariaBusy==='true';}
 
 $('#clear-database').onclick=async()=>{if($('#clear-confirmation').value!=='CLEAR')return message('Type CLEAR to confirm.',true);if(!confirm('Clear all assets and imported reference data? A backup will be saved first.'))return;try{const result=await api('/api/clear',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({confirmation:'CLEAR'})});$('#clear-confirmation').value='';resetImportState(true);selectedAssets.clear();await load();message('Asset register cleared. Import coverage and history retained. Backup saved: '+result.backup)}catch(err){message(err.message,true)}};
 
@@ -438,7 +679,7 @@ function setupBackupSelection(){$('#backup-select-all').onchange=event=>setAllSa
 setupBackupSelection();
 async function loadBackups(){const container=$('#backup-list');try{const backups=await api('/api/backups');savedBackups=backups;
 const latest=$('#latest-backup');
-if(latest)latest.textContent=backups.length?'Latest saved backup · '+new Date(backups[0].modified).toLocaleString():'No saved backup';
+if(latest)latest.textContent=backups.length?'Last backup · '+new Date(backups[0].modified).toLocaleString(undefined,{dateStyle:'medium',timeStyle:'short'}):'No saved backup';
 const names=new Set(backups.map(backup=>backup.filename));selectedBackupNames=new Set([...selectedBackupNames].filter(name=>names.has(name)));container.replaceChildren();if(!backups.length)container.append(el('p','No backups yet.'));for(const backup of backups){const row=el('div',null,'backup-row'),choice=el('label',null,'backup-choice'),check=el('input');check.type='checkbox';check.checked=selectedBackupNames.has(backup.filename);check.dataset.backupName=backup.filename;check.setAttribute('aria-label','Select backup '+backup.filename);check.onchange=()=>setSavedBackupSelection(backup.filename,check.checked);choice.append(check);const info=el('div');info.append(el('strong',backup.filename),el('small',(backup.routine?'Routine automatic · ':'Manual, safety or legacy · ')+`${new Date(backup.modified).toLocaleString()} · ${(backup.size/1024/1024).toFixed(2)} MB`));const button=el('button','Restore','secondary');button.onclick=async()=>{if(!confirm(`Restore ${backup.filename}? Current data will be replaced after a safety backup is created.`))return;button.disabled=true;try{const result=await api('/api/backups/restore',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({filename:backup.filename})});selectedAssets.clear();resetImportState();await load();await loadBackups();showRestoreWarning(result.warning);message('Database backup restored. Safety backup saved: '+result.safety_backup)}catch(err){message(err.message,true)}finally{button.disabled=false}};row.append(choice,info,button);container.append(row)}updateBackupSelectionUI()}catch(err){savedBackups=[];selectedBackupNames.clear();container.replaceChildren(el('p',err.message,'error'));updateBackupSelectionUI()}}
 $('#refresh-backups').onclick=loadBackups;
 
@@ -591,8 +832,8 @@ function renderImportConflicts(out,result){
 function renderFirstImportAudit(out,result){
  const audit=result.first_import_audit;
  const panel=el('section',null,'first-import-audit');
- panel.append(el('h2','First import: check your starting database'),
-  el('p',`${audit.asset_tab_count} asset tabs · ${audit.reference_tabs.length} reference-only tabs · ${result.unresolved_count||0} identity rows need decisions before import.`),
+ panel.append(el('h2','Check your first import'),
+  el('p',`Asset tabs · ${audit.asset_tab_count}   /   Reference tabs · ${audit.reference_tabs.length}   /   Matches to resolve · ${result.unresolved_count||0}`),
   el('p',`${audit.assets_with_blockers} proposed assets have quality issues that would keep them out of a trusted snapshot until resolved. Those issues are separate from the identity decisions.`));
  if(audit.readiness_note)panel.append(el('p',audit.readiness_note,'muted'));
  if(result.unresolved_count){
@@ -636,10 +877,13 @@ function renderImportPreview(result){
  for(const row of importReview.conflicts)if(row.decision)importReview.decisions.set(row.row_key,{row_key:row.row_key,...row.decision});
  if(importReview.draftKey)restoreImportDraft(importReview);
  if(importReview.dirty.size)previewToken=null;
- const out=$('#import-result');out.replaceChildren(el('p',`${result.counts.Assets} assets · ${result.counts['Inspection Plan']} inspections · ${result.additions} new · ${result.updates} matching records reviewed for update`));
+ const out=$('#import-result');
+ const quantity=(n,label)=>n+' '+label+(n===1?'':'s');
+ out.replaceChildren(el('h2',`Preview · ${quantity(result.counts.Assets,'asset')} · ${quantity(result.counts['Inspection Plan'],'inspection')}`),
+  el('p',`${result.additions} new · ${quantity(result.updates,'matching record')} reviewed for update`));
  const impact=el('p');impact.id='import-mode-impact';impact.dataset.retained=result.retained;impact.setAttribute('role','status');out.append(impact);
  if(result.format==='legacy'){
-  out.append(el('p',`Original workbook · ${result.included_sheets.length} tabs included · ${result.excluded_sheets.length} excluded`));
+  out.append(el('p',`Original workbook · ${quantity(result.included_sheets.length,'tab')} included · ${result.excluded_sheets.length} excluded`));
   if(result.excluded_sheets.length)out.append(el('p','Excluded tabs: '+result.excluded_sheets.join(', ')));
   if(result.skipped_count)out.append(el('p',`${result.skipped_count} incoming rows skipped. Existing records are retained; merge mode is required.`));
   if(result.remembered_count)out.append(el('p',`Reused ${result.remembered_count} saved identity decisions for unchanged source rows. You can review or change them below.`,'info'));
@@ -687,7 +931,7 @@ function renderImportPreview(result){
  };
  if(needsCoverage){
   const label=el('label'),check=el('input');check.type='checkbox';check.id='import-coverage-ack';
-  check.onchange=()=>updateReady(check.checked);
+  check.onchange=()=>{updateReady(check.checked);if(typeof renderImportProgress==='function')renderImportProgress()};
   label.append(check,el('span','I reviewed the rows not classified as assets and accept this extraction coverage. Original values remain archived.'));out.append(label);
  }
  updateReady(!needsCoverage);renderImportSheets();

@@ -1,3 +1,4 @@
+from contextlib import closing
 import tempfile
 import unittest
 from pathlib import Path
@@ -408,7 +409,7 @@ class ReconciliationTests(unittest.TestCase):
             saved = store.get_asset(asset['id'])
             self.assertEqual(saved['inspections'][0]['last_inspection_month'],'2026-01')
             self.assertEqual(saved['inspections'][0]['next_inspection_month'],'2027-01')
-            with sqlite3.connect(store.db_path) as conn:
+            with closing(sqlite3.connect(store.db_path)) as conn, conn:
                 reason = json.loads(conn.execute("SELECT reason FROM correction_events WHERE origin='reconciliation'").fetchone()[0])
             self.assertEqual(reason[0]['earlier_due_decision'], {'actual_month':'2026-01', 'previous_due':'2030-05',
                 'approved_due':'2027-01', 'inspection_type':'OSI','reason':update['source']['earlier_due_reason']})
@@ -455,7 +456,7 @@ class ReconciliationTests(unittest.TestCase):
             inspection = {'inspection_type':'OSI','applicable':'Yes','source_sheet':'Vessels & TKs','source_row':252,
                           'last_source_cell':'N252','next_source_cell':'O252','last_original':'Out of Scope','next_original':'Out of Scope'}
             asset = store.save_asset(None, {'name':'Legacy held vessel','family':'Vessel','inspections':[inspection]}, None)
-            with sqlite3.connect(store.db_path) as conn:
+            with closing(sqlite3.connect(store.db_path)) as conn, conn:
                 raw = json.loads(conn.execute('SELECT details FROM assets WHERE id=?',(asset['id'],)).fetchone()[0])
                 raw['inspections'][0].pop('_owner_applicability',None)
                 conn.execute('UPDATE assets SET details=? WHERE id=?',(json.dumps(raw),asset['id']))
@@ -466,7 +467,7 @@ class ReconciliationTests(unittest.TestCase):
                       'fields':{'last_inspection_month':'2026-01'},'source':completed_source(asset,'2026-01')}
             with self.assertRaisesRegex(ValueError,'Resolve any held scope'):
                 apply_reconciliation(store,[update])
-            with sqlite3.connect(store.db_path) as conn:
+            with closing(sqlite3.connect(store.db_path)) as conn, conn:
                 self.assertEqual(json.loads(conn.execute('SELECT details FROM assets WHERE id=?',(asset['id'],)).fetchone()[0]),raw)
 
     def test_different_workbook_rows_cannot_combine_actual_and_due_for_same_scope(self):

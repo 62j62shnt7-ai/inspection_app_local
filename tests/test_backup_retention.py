@@ -127,8 +127,9 @@ class BackupRetentionTests(unittest.TestCase):
         restore_backup(self.store,foreign_backup)
         settings=self.settings()
         self.assertEqual(settings['routine_owner'],owner)
-        self.assertNotIn(str(foreign_routine),settings['routine_copies']['local'])
-        self.assertIn(original['local_path'],settings['routine_copies']['local'])
+        # The ledger uses absolute, resolved paths. macOS temp paths can start with /var.
+        self.assertNotIn(str(foreign_routine.resolve()),settings['routine_copies']['local'])
+        self.assertIn(str(Path(original['local_path']).resolve()),settings['routine_copies']['local'])
         self.at+=timedelta(days=40)
         automatic_backup(self.store)
         self.assertFalse(Path(original['local_path']).exists())

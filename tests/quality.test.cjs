@@ -58,7 +58,7 @@ test('batch verification preview requests every selected ID, shows values and bl
   {id:'b',name:'FL-2',source:{sheet:'FLs',row:9},required_fields:[{field:'identity',value:{tag_original:null,asset_number_original:'',oracle_description:'Line 4'}},{field:'context',value:{location_from:'North'}}],blockers:['Identifier is shared by multiple assets; review identity']}
  ]};
  const nodes={};function node(text=''){return {textContent:text,value:'',checked:false,disabled:false,children:[],dataset:{},append(...items){this.children.push(...items)},replaceChildren(...items){this.children=items},setAttribute(){},showModal(){this.opened=true},close(){this.closed=true}}}
- const ctx=vm.createContext({selectedAssets:new Set(['a','b']),bulkVerificationPreview:null,bulkVerificationPage:1,bulkVerificationPageSize:25,bulkVerificationSearch:'',
+ const ctx=vm.createContext({selectedAssets:new Set(['a','b']),activeView:'assets',bulkVerificationLoading:false,bulkVerificationSaving:false,bulkVerificationPreview:null,bulkVerificationPage:1,bulkVerificationPageSize:25,bulkVerificationSearch:'',
   $:selector=>nodes[selector]??=node(),el:(tag,text,cls)=>{const result=node(text??'');result.tagName=tag;result.className=cls||'';return result},
   verificationLabel:value=>value,verificationValue:value=>typeof value==='object'?JSON.stringify(value):String(value),batchVerificationValue:value=>typeof value==='object'?Object.entries(value).map(([k,v])=>`${k}: ${v===null||v===undefined||v===''?'Blank':v}`).join(' · '):String(value),message(text){ctx.lastMessage=text},
   load:async()=>{},renderAssets(){},loadQuality:async()=>{},
@@ -75,13 +75,13 @@ test('batch verification preview requests every selected ID, shows values and bl
  nodes['#batch-verification-evidence'].value='Workbook MIP · tabs reviewed';nodes['#batch-verification-confirm'].checked=false;
  await ctx.applyBulkVerification();assert.equal(applied,0);
  nodes['#batch-verification-confirm'].checked=true;nodes['#batch-verification-evidence'].value='';await ctx.applyBulkVerification();assert.equal(applied,0);
- nodes['#batch-verification-evidence'].value='Workbook MIP · tabs reviewed';await ctx.applyBulkVerification();assert.equal(applied,1);assert.equal(ctx.selectedAssets.size,0);assert.equal(nodes['#batch-verification-dialog'].closed,true);
+ nodes['#batch-verification-evidence'].value='Workbook MIP · tabs reviewed';await Promise.all([ctx.applyBulkVerification(),ctx.applyBulkVerification()]);assert.equal(applied,1);assert.equal(ctx.selectedAssets.size,0);assert.equal(nodes['#batch-verification-dialog'].closed,true);
 });
 
 test('register selection accumulates across pages and filters before batch verification',async()=>{
  const appSource=fs.readFileSync('static/app.js','utf8'),selectedAssets=new Set(),nodes={};
  function node(){return {value:'',checked:false,children:[],replaceChildren(...items){this.children=items},setAttribute(){},showModal(){this.opened=true}}}
- const ctx=vm.createContext({selectedAssets,bulkVerificationPreview:null,bulkVerificationPage:1,bulkVerificationPageSize:25,bulkVerificationSearch:'',
+ const ctx=vm.createContext({selectedAssets,activeView:'assets',bulkVerificationLoading:false,bulkVerificationSaving:false,bulkVerificationPreview:null,bulkVerificationPage:1,bulkVerificationPageSize:25,bulkVerificationSearch:'',
   $:selector=>nodes[selector]??=node(),el:(tag,text)=>{const result=node();result.textContent=text??'';return result},
   visibleAssetRows:()=>[],verificationLabel:value=>value,batchVerificationValue:value=>String(value),verificationValue:value=>String(value),message(){},
   api:async(path,options)=>{ctx.request=JSON.parse(options.body);return {preview_id:'p',revision:1,asset_count:2,assets:ctx.request.asset_ids.map(id=>({id,name:id,required_fields:[],blockers:[]}))}},
@@ -93,6 +93,16 @@ test('register selection accumulates across pages and filters before batch verif
  assert.deepEqual(Array.from(selectedAssets),['page-1-asset','filtered-page-2-asset']);
  await ctx.openSelectedVerification();
  assert.deepEqual(Array.from(ctx.request.asset_ids),['page-1-asset','filtered-page-2-asset']);
+ let resolve,requests=0;
+ ctx.api=()=>{requests++;return new Promise(done=>{resolve=done})};
+ const pending=ctx.openSelectedVerification();
+ await ctx.openSelectedVerification();
+ assert.equal(requests,1);
+ selectedAssets.delete('page-1-asset');selectedAssets.add('different-asset');
+ resolve({preview_id:'stale',assets:[]});
+ await pending;
+ assert.notEqual(ctx.bulkVerificationPreview?.preview_id,'stale');
+ assert.equal(ctx.bulkVerificationLoading,false);
 });
 
 function getFunctionBody(name){const start=source.indexOf('function '+name+'(');assert.notEqual(start,-1,`${name} must exist`);let depth=0,opened=false;for(let i=source.indexOf('{',start);i<source.length;i++){if(source[i]==='{'){depth++;opened=true}if(source[i]==='}'){depth--;if(opened&&depth===0)return source.slice(start,i+1)}}throw Error('missing function end')}
@@ -178,4 +188,33 @@ test('date review panels follow available candidate counts and update when clear
  assert.equal(nodes['#century-panel'].hidden,false);assert.equal(nodes['#month-year-panel'].hidden,true);assert.equal(nodes['#year-only-panel'].hidden,false);
  ctx.renderDateReviewPanels({century:0,month_year:1,year_only:0});
  assert.equal(nodes['#century-panel'].hidden,true);assert.equal(nodes['#month-year-panel'].hidden,false);assert.equal(nodes['#year-only-panel'].hidden,true);
+});
+
+test('import progress waits for preview approval and handles a resumed review',()=>{
+ const list={replaceChildren(){this.items=[]},append(node){this.items.push(node)}};
+ const apply={hidden:true,disabled:true};
+ const ctx=vm.createContext({
+  importReview:{token:null},importInfo:null,previewToken:null,importCommitPending:false,importBusy:false,
+  $:selector=>selector==='#apply'?apply:list,
+  el:(tag,text)=>({text,setAttribute(key,value){this[key]=value}})
+ });
+ vm.runInContext(source,ctx);
+ const current=()=>{
+  ctx.renderImportProgress();
+  const selected=list.items.filter(item=>item['aria-current']==='step');
+  assert.equal(selected.length,1);
+  return selected[0].text;
+ };
+ assert.equal(current(),'Select workbook');
+ ctx.importInfo={format:'legacy'};
+ assert.equal(current(),'Choose what to import');
+ ctx.importInfo=null;
+ ctx.importReview.token=ctx.previewToken='resumed';
+ assert.equal(current(),'Check matches');
+ apply.hidden=false;
+ assert.equal(current(),'Check matches');
+ apply.disabled=false;
+ assert.equal(current(),'Confirm import');
+ ctx.importCommitPending=true;
+ assert.equal(current(),'Applying reviewed changes…');
 });

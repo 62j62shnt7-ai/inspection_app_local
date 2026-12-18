@@ -1,6 +1,6 @@
 import ast
 import hashlib
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import shutil
 import subprocess
 import sys
@@ -74,7 +74,10 @@ class PackageTests(unittest.TestCase):
             release = self.build('تطبيق Inspection')
         runtime = release.path / 'runtime/windows'
         pth = (runtime / 'python314._pth').read_text()
-        paths = [(runtime / line).resolve() for line in pth.splitlines() if line and not line.startswith('import ')]
+        # Embedded CPython 3.14 on Windows resolves "../.." to runtime, one level too low.
+        self.assertIn(r'..\..', pth.splitlines())
+        self.assertIn(r'Lib\site-packages', pth.splitlines())
+        paths = [runtime.joinpath(*PureWindowsPath(line).parts).resolve() for line in pth.splitlines() if line and not line.startswith('import ')]
         for mod in ('inspection_app', 'openpyxl', 'et_xmlfile'):
             self.assertTrue(any((path / mod / '__init__.py').is_file() for path in paths), mod)
         # Only source and copied dependencies, never host site-packages. Exercise

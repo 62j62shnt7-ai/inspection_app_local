@@ -1,6 +1,6 @@
 # Excel inspection workflows
 
-Open **Data & backups → Export to Excel**. All generation runs locally using bundled Python and openpyxl; Microsoft Excel is not required to generate a workbook.
+Open **Data & backups → Export** or choose **More exports** in the master register. All generation runs locally using bundled Python and openpyxl; Microsoft Excel is not required to generate a workbook.
 
 The full editable export runs in the background and shows its current stage and progress while it builds. The database lock is held only while it reads a consistent snapshot, so the rest of the app remains available during workbook generation.
 
@@ -36,9 +36,13 @@ Excel recovery preserves supported business records, permanent IDs, nested relat
 
 ## Standalone annual plans and reports
 
-Select **Yearly Inspection Plan**, choose a planning year independently of the dashboard, and optionally filter actual area/location, asset family, source sheet, inspection type, or tag/equipment description. Set a reporting reference month and choose whether to include separate overdue and unresolved sections, a monthly summary, or January–December worksheets. Click **Export Yearly Plan**.
+For the on-screen plan, use **Yearly inspection plan → Export yearly Excel**. The selected year, source sheet and inspection type carry through to the workbook. With **Include inspections due before this year** checked, earlier due dates appear on a separate **Earlier Inspections** sheet when present. This uses the start of the selected year as the cutoff. The overdue status still depends on the reporting reference month.
+
+For additional reporting options, open **Data & backups → Export**. Select **Yearly Inspection Plan**, choose a planning year independently of the dashboard, and optionally filter actual area/location, asset family, source sheet, inspection type, or tag/equipment description. Set a reporting reference month and choose whether to include separate overdue and unresolved sections, a monthly summary, or January–December worksheets. Click **Export Yearly Plan**.
 
 The report includes an annual overview, inspection obligations, monthly counts, scope and planning notes, and selected optional sections. Prior-year overdue obligations remain separate from the selected year's monthly schedule. OSI and Internal obligations count separately. Overdue begins after the due month ends; unknown dates remain undated. Reports follow application applicability, archive, and current derived review rules.
+
+For the current register view, choose **Export filtered Excel**. The report includes all pages in the current sort and grouping order. The checkboxes select assets for separate actions and do not narrow this export.
 
 **Filtered Asset Register** and **Management Summary** are also dated report snapshots. Manual report annotations are not authoritative database edits and cannot be synchronized or used to recover the full database.
 

@@ -19,6 +19,7 @@ def main():
     parser = argparse.ArgumentParser(description='Local Master Inspection Plan')
     parser.add_argument('--data', type=Path, default=Path(__file__).resolve().parent / 'data')
     parser.add_argument('--port', type=int, default=8642)
+    parser.add_argument('--no-browser', action='store_true', help='Print the local URL without opening a browser')
     parser.add_argument('--verbose', action='store_true', help='Print Python traces for unexpected import errors')
     args = parser.parse_args()
     try:
@@ -35,7 +36,8 @@ def main():
             server = create_server(store, args.port, diagnostics=lambda line: print(line, flush=True), verbose=args.verbose)
             url = 'http://127.0.0.1:%s/' % server.server_port
             print('Master Inspection Plan running at', url, flush=True)
-            threading.Timer(0.5, lambda: webbrowser.open(url)).start()
+            if not args.no_browser:
+                threading.Timer(0.5, lambda: webbrowser.open(url)).start()
             try: server.serve_forever()
             except KeyboardInterrupt: pass
             finally: server.server_close()

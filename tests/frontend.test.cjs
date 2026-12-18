@@ -44,7 +44,7 @@ test('main served script can render an import preview without loading a second s
  const ctx=vm.createContext({document,window:{addEventListener(){}},sessionStorage:{getItem:()=>null},localStorage:{getItem:()=>null},fetch:()=>new Promise(()=>{}),Date});
  vm.runInContext(fs.readFileSync('static/app.js','utf8'),ctx);
  ctx.renderImportPreview({token:'preview',format:'legacy',conflicts:[],partial:false,counts:{Assets:1,'Inspection Plan':1,'Review Items':0},additions:1,updates:0,retained:0,errors:[],comparison:[],included_sheets:['FLs'],excluded_sheets:[],sheet_summary:[]});
- assert.match(nodes['#import-result'].children[0].textContent,/1 assets/);assert.equal(nodes['#apply'].hidden,false);
+ assert.match(nodes['#import-result'].children[0].textContent,/1 asset · 1 inspection$/);assert.equal(nodes['#apply'].hidden,false);
  const all=n=>[n,...n.children.flatMap(all)],custom=all(nodes['#custom-end-host']).find(n=>n.id==='custom-end');assert.ok(custom);assert.equal(custom.type,'text');assert.ok(all(nodes['#custom-end-host']).some(n=>n.className==='month-picker-toggle'));
  const comparison=Array.from({length:201},(_,i)=>({status:'new',id:String(i),name:'Asset '+i}));
  ctx.renderImportPreview({token:'preview2',format:'cleaned',conflicts:[],partial:false,counts:{Assets:201,'Inspection Plan':201,'Review Items':0},additions:201,updates:0,retained:0,errors:[],comparison,included_sheets:[],excluded_sheets:[],sheet_summary:[]});
@@ -236,6 +236,22 @@ test('asset grouping keeps all entries and sorts groups by selected local field'
  assert.equal(result.length,3);assert.equal(result[0].label,'East');assert.equal(result[1].label,'West');assert.equal(result[2].label,'Unspecified');
  assert.equal(context.groupAssetRows([{id:'a'},{id:'b'}],'').length,1);
 });
+test('yearly distribution separates earlier inspections from the selected year',()=>{
+ const ctx=vm.createContext({});vm.runInContext(getFunction('yearlyDistribution'),ctx);
+ const result=ctx.yearlyDistribution([['2026-12'],['2027-01'],['2027-12'],['2027-12']],'2027');
+ assert.equal(result.earlier,1);
+ assert.deepEqual([...result.counts],[1,0,0,0,0,0,0,0,0,0,0,2]);
+});
+
+test('editor opens on the section associated with the selected task',()=>{
+ const ctx=vm.createContext({});vm.runInContext(getFunction('editorStartTab'),ctx);
+ assert.equal(ctx.editorStartTab({}),0);
+ assert.equal(ctx.editorStartTab({inspectionType:'Internal'}),1);
+ for(const [field,index] of [['inspections.OSI.next_inspection_month',1],['technical_details.0',2],['notes',3],['source_archive',4]]){
+  assert.equal(ctx.editorStartTab({issue:{field}}),index);
+ }
+});
+
 test('yearly plan includes earlier months only when carry-over is selected',()=>{
  const context=vm.createContext({active:a=>a.record_status!=='Archived',applicable:i=>i.applicable==='Yes'});vm.runInContext(getFunction('yearlyRows'),context);
  const rows=[{name:'Past',inspections:[{inspection_type:'OSI',applicable:'Yes',next_inspection_month:'2025-03'}]},{name:'Current',inspections:[{inspection_type:'OSI',applicable:'Yes',next_inspection_month:'2027-02'}]},{name:'Future',inspections:[{inspection_type:'OSI',applicable:'Yes',next_inspection_month:'2028-01'}]}];
@@ -295,10 +311,53 @@ test('source navigation exits both reconciliation-only views',()=>{
  assert.equal(ctx.onlyRecentRecon,false);assert.equal(ctx.onlyConfirmedRecon,false);
 });
 
+test('a new register offers setup without a zero-filled dashboard',()=>{
+ const nodes={};
+ const ctx=vm.createContext({$:selector=>nodes[selector]??={},assets:[]});
+ vm.runInContext(getFunction('renderDashboard'),ctx);
+ ctx.renderDashboard();
+ assert.equal(nodes['#dashboard-loading'].hidden,true);
+ assert.equal(nodes['#first-use'].hidden,false);
+ for(const id of ['schedule-heading','dashboard-summary','dashboard-work'])assert.equal(nodes['#'+id].hidden,true);
+});
+
+test('import choices follow workbook discovery and remain available on resume',()=>{
+ const {ctx,nodes}=importContext();
+ const info=ctx.importInfo;
+ ctx.importInfo=null;
+ ctx.updateImportMode();
+ assert.equal(nodes['#import-options'].hidden,true);
+ ctx.importInfo=info;
+ ctx.updateImportMode();
+ assert.equal(nodes['#import-options'].hidden,false);
+ ctx.importInfo=null;
+ ctx.importReview={token:'resume',partial:true};
+ ctx.updateImportMode();
+ assert.equal(nodes['#import-options'].hidden,false);
+ assert.equal(nodes['#import-mode-replace'].disabled,true);
+});
+
+test('global search clears grouping, reconciliation restrictions and old filters',()=>{
+ const nodes={};
+ const ctx=vm.createContext({$:id=>nodes[id]??={value:'old'},assetPage:4,onlyRecentRecon:true,onlyConfirmedRecon:true});
+ vm.runInContext(getFunction('resetRegisterFilters'),ctx);
+ ctx.resetRegisterFilters('AG-101');
+ assert.equal(nodes['#search'].value,'AG-101');
+ for(const id of ['sheet','family','service','due-filter','review-filter','group-assets'])assert.equal(nodes['#'+id].value,'');
+ assert.equal(nodes['#status'].value,'active');
+ assert.equal(ctx.assetPage,1);
+ assert.equal(ctx.onlyRecentRecon,false);
+ assert.equal(ctx.onlyConfirmedRecon,false);
+});
+
 test('dashboard summary and aging cards exit reconciliation restrictions',()=>{
  function node(){return {value:'',children:[],dataset:{},classList:{add(){}},append(...xs){this.children.push(...xs)},replaceChildren(...xs){this.children=xs},setAttribute(){}}}
- const nodes={};const ctx=vm.createContext({$:s=>s==='#import-mode-impact'?(nodes[s]??null):(nodes[s]??=node()),assets:[],onlyRecentRecon:true,onlyConfirmedRecon:true,assetPage:4,Date,el:()=>node(),active:()=>true,applicable:()=>true,currentMonth:()=> '2026-11',addMonths:()=> '2027-02',queuePanel:()=>node(),renderSheetShortcuts(){},show(){}});
+ const nodes={};const ctx=vm.createContext({$:s=>s==='#import-mode-impact'?(nodes[s]??null):(nodes[s]??=node()),assets:[{name:"Tank"}],onlyRecentRecon:true,onlyConfirmedRecon:true,assetPage:4,Date,el:()=>node(),active:()=>true,applicable:()=>true,currentMonth:()=> '2026-11',addMonths:()=> '2027-02',queuePanel:()=>node(),renderSheetShortcuts(){},show(){}});
  vm.runInContext(getFunction('scopeNeedsDecision'),ctx);vm.runInContext(getFunction('renderDashboard'),ctx);ctx.renderDashboard();
+ assert.equal(nodes['#first-use'].hidden,true);
+ assert.equal(nodes['#dashboard-summary'].hidden,false);
+ assert.equal(nodes['#dashboard-work'].hidden,false);
+ assert.equal(nodes['#cards'].children.length,6);
  for(const card of [...nodes['#cards'].children,...nodes['#aging-panel'].children[1].children]){
   ctx.onlyRecentRecon=true;ctx.onlyConfirmedRecon=true;ctx.assetPage=4;card.onclick();
   assert.equal(ctx.onlyRecentRecon,false);assert.equal(ctx.onlyConfirmedRecon,false);assert.equal(ctx.assetPage,1);
@@ -311,6 +370,9 @@ test('verify selected follows the cross-page register selection bar',()=>{
  const selectedAssets=new Set(['asset-selected-on-another-page']);const ctx=vm.createContext({$:selector=>nodes[selector],selectedAssets,visibleAssetRows:()=>[]});
  vm.runInContext(getFunction('updateSelectionBar'),ctx);ctx.updateSelectionBar();
  assert.equal(nodes['#selection-bar'].hidden,false);assert.equal(nodes['#verify-selected'].disabled,false);
+ nodes['#verify-selected'].ariaBusy='true';ctx.updateSelectionBar();
+ assert.equal(nodes['#verify-selected'].disabled,true);
+ nodes['#verify-selected'].ariaBusy='false';
  selectedAssets.clear();ctx.updateSelectionBar();assert.equal(nodes['#selection-bar'].hidden,true);assert.equal(nodes['#verify-selected'].disabled,true);
 });
 
@@ -487,6 +549,12 @@ test('yearly binary export sends the current reset epoch like other POST request
  await ctx.api('/api/example',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});await nodes['#year-xlsx'].onclick();
  assert.equal(calls[1].options.headers['X-App-Token'],calls[0].options.headers['X-App-Token']);
  assert.equal(calls[1].options.headers['X-Data-Epoch'],calls[0].options.headers['X-Data-Epoch']);
+ assert.equal(JSON.parse(calls[1].options.body).options.include_prior,false);
+ nodes['#year-carry'].checked=true;
+ await nodes['#year-xlsx'].onclick();
+ const {options}=JSON.parse(calls[2].options.body);
+ assert.equal(options.include_prior,true);
+ assert.equal(options.include_overdue,false);
 });
 
 test('out-of-order editor opens cannot replace the newer editor',async()=>{

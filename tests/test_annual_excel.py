@@ -41,6 +41,28 @@ class AnnualExcelTests(unittest.TestCase):
     def values(self, book, name):
         return list(book[name].values)
 
+    def test_prior_year_sheet_uses_selected_year_not_today_and_preserves_technical_cells(self):
+        with closing(sqlite3.connect(self.store.db_path)) as conn, conn:
+            raw=conn.execute("SELECT details FROM assets WHERE id='B'").fetchone()[0]
+            details=json.loads(raw)
+            details['technical_details']=[{'field_label':'Diameter','value':'310','unit_explicit':'mm'}]
+            conn.execute("UPDATE assets SET details=? WHERE id='B'",(json.dumps(details),))
+        # December 2026 is before the plan year, but is still in the future as of June.
+        book=self.export(reference_month='2026-06',include_prior=True,include_overdue=False)
+        prior=self.values(book,'04 - Earlier Inspections')[5:]
+        self.assertEqual([(row[0],row[7],row[11]) for row in prior],[('B','2026-12','Scheduled')])
+        self.assertNotIn('04 - Overdue Inspections',book.sheetnames)
+        self.assertEqual([row[0] for row in self.values(book,'02 - Master Annual Plan')[5:]],['A','A'])
+        source=next(r for r in self.values(book,'Tanks')[5:] if r[0]=='Asset B')
+        self.assertEqual(source[13],'Diameter: 310 mm')
+        self.assertNotIn('04 - Earlier Inspections',self.export(include_prior=False).sheetnames)
+
+    def test_past_plan_carry_does_not_pull_later_overdue_inspections(self):
+        book=self.export(reference_month='2029-01',include_prior=True,include_overdue=False)
+        prior=self.values(book,'04 - Earlier Inspections')[5:]
+        self.assertEqual([(row[0],row[11]) for row in prior],[('B','Overdue')])
+        self.assertNotIn('Asset D',[r[0] for r in self.values(book,'Tanks')[5:]])
+
     def test_overview_selection_panes_match_vertical_freeze(self):
         book=self.export();view=book['01 - Annual Overview'].sheet_view
         if not view.pane.xSplit:
@@ -153,6 +175,19 @@ class AnnualExcelTests(unittest.TestCase):
             with self.assertRaises(OSError):self.export()
         self.assertEqual(self.path.read_bytes(),b'previous')
         self.assertFalse(list(self.path.parent.glob('.inspection-report-*.xlsx')))
+
+    def test_filtered_exports_keep_register_scope_and_order_across_pages(self):
+        from inspection_app.register import query_register
+        filters={'status':'active','ids':['A','C','E','F'],'search':'North',
+                 'sort':'name','descending':True,'size':1,'page':2}
+        page=query_register(self.store,filters)
+        self.assertEqual([row['id'] for row in page['rows']],['C'])
+        report=query_register(self.store,filters,export=True)
+        self.assertEqual([row['id'] for row in report['rows']],['F','C','A'])
+        annual_excel.export_filtered_workbook(self.store,self.path,{'filters':filters})
+        book=load_workbook(self.path);self.addCleanup(book.close)
+        self.assertEqual([row[0] for row in self.values(book,'Asset Register')[5:]],['F','C','A'])
+        self.assertIsInstance(filters['ids'],list)
 
     def test_filtered_register_respects_archived_selection(self):
         annual_excel.export_filtered_workbook(self.store,self.path,{'filters':{'status':'archived'}})

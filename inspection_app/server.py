@@ -10,6 +10,7 @@ from .quality import scan_quality, assess_readiness, verify_fields, asset_verifi
 from .import_batches import invalidate_batches
 from .mutations import clear_master
 from .cleanup import inventory, preview_cleanup, apply_cleanup, set_coverage_dismissed, data_epoch
+import errno
 import json
 import io
 import re
@@ -18,11 +19,12 @@ import sqlite3
 import threading
 import tempfile
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote
+from zipfile import BadZipFile
 from .imports import preview_import, apply_import, resolve_import
 from .legacy import inspect_workbook
 from .backups import create_backup, restore_backup, list_backups, restore_saved_backup, delete_saved_backups
@@ -30,6 +32,21 @@ from .exports import export_workbook
 from .reconciliation import reconcile_workbook, apply_reconciliation
 
 STATIC = Path(__file__).resolve().parent.parent / 'static'
+
+@contextmanager
+def staged_upload(body, suffix):
+    """Close uploads before processing on Windows, and clean up even on a short write."""
+    with tempfile.TemporaryDirectory(prefix='inspection-upload-') as directory:
+        path = Path(directory) / ('upload' + suffix)
+        if path.write_bytes(body) != len(body):
+            raise OSError(errno.ENOSPC, 'Incomplete upload')
+        try:
+            yield path
+        except BadZipFile as exc:
+            if suffix != '.xlsx':
+                raise ValueError('Cannot read this package. Choose a complete recovery ZIP.') from exc
+            raise ValueError('Cannot read this workbook. Check that it opens in Excel and save a new .xlsx copy.') from exc
+
 
 def create_server(store, port=0, *, diagnostics=None, verbose=False):
     token = secrets.token_urlsafe(32)
@@ -144,6 +161,18 @@ def create_server(store, port=0, *, diagnostics=None, verbose=False):
             origin = self.headers.get('Origin')
             if origin and origin != 'http://' + expected: return False
             return not mutation or self.headers.get('X-App-Token') == token
+        def storage_error(self, error):
+            if getattr(error, 'errno', None) == errno.ENOSPC or getattr(error, 'sqlite_errorcode', None) == sqlite3.SQLITE_FULL:
+                return self.respond(507, {'error':'Storage is full. Free space and check the result before retrying.'})
+            if isinstance(error, sqlite3.OperationalError):
+                return self.respond(503, {'error':'Database is busy or unavailable. Refresh and check the result before retrying.'})
+            return self.respond(503, {'error':'Cannot access the file or folder. Check permissions and available storage before retrying.'})
+
+        def check_epoch(self):
+            epoch = data_epoch(store)
+            if epoch != 'initial' and self.headers.get('X-Data-Epoch') != epoch:
+                raise ValueError('Working data was reset. Reload this page before making changes.')
+
         def do_GET(self):
             return self.run_locked(self._get)
 
@@ -224,8 +253,7 @@ def create_server(store, port=0, *, diagnostics=None, verbose=False):
                     start = params.get('start',[current])[0]; end = params.get('end',[current])[0]
                     return self.respond(200,store.dashboard(current,start,end))
                 return self.respond(404,{'error':'Not found'})
-            except sqlite3.OperationalError:
-                return self.respond(503,{'error':'Database is busy or unavailable. Wait for the current operation to finish, then refresh.'})
+            except (OSError, sqlite3.OperationalError) as exc: return self.storage_error(exc)
             except KeyError: return self.respond(404,{'error':'Asset not found'})
             except ValueError as exc: return self.respond(400,{'error':str(exc)})
         def do_POST(self):
@@ -233,9 +261,15 @@ def create_server(store, port=0, *, diagnostics=None, verbose=False):
                 if not self.permitted(True): return self.respond(403, {'error':'Forbidden'})
                 try:
                     from .folder_picker import choose_folder
-                    folder = choose_folder()
+                    self.check_epoch()
+                    folder = choose_folder()  # Do not hold the register lock while the picker is open.
                     if folder is None: return self.respond(200, {'cancelled':True})
-                    return self.respond(200,configure_backup_folder(store,folder))
+                    with store._lock:
+                        self.check_epoch()
+                        result = configure_backup_folder(store,folder)
+                    return self.respond(200,result)
+                except (OSError, sqlite3.OperationalError) as exc:
+                    return self.storage_error(exc)
                 except ValueError as exc:
                     return self.respond(400,{'error':str(exc)})
             self.mutate()
@@ -260,46 +294,32 @@ def create_server(store, port=0, *, diagnostics=None, verbose=False):
         def _mutate(self):
             if not self.permitted(True): return self.respond(403,{'error':'Forbidden'})
             try:
-                epoch = data_epoch(store)
-                if epoch!='initial' and self.headers.get('X-Data-Epoch')!=epoch:
-                    raise ValueError('Working data was reset. Reload this page before making changes.')
+                self.check_epoch()
                 path=urlparse(self.path).path
                 length = int(self.headers.get('Content-Length','0'))
                 limit=256*1024*1024 if path in ('/api/restore','/api/recovery/restore','/api/excel/preview','/api/excel/recovery-preview') else 20*1024*1024
                 if length < 1 or length > limit: return self.respond(400,{'error':'Invalid request size'})
-                body = self.rfile.read(length); path = urlparse(self.path).path
-                if path == '/api/restore':
-                    with tempfile.NamedTemporaryFile(suffix='.db', delete=False) as temp:
-                        temp.write(body); temp_path = Path(temp.name)
-                    try: result = restore_backup(store, temp_path)
-                    finally: temp_path.unlink(missing_ok=True)
-                    return self.respond(200, result)
+                body = self.rfile.read(length)
+                if len(body) != length:
+                    raise ValueError('Upload interrupted. Send the complete file again.')
+                if path in ('/api/restore','/api/recovery/restore'):
+                    package = path == '/api/recovery/restore'
+                    with staged_upload(body, '.zip' if package else '.db') as temp_path:
+                        result = (restore_master_package if package else restore_backup)(store, temp_path)
+                    return self.respond(200,result)
                 if path == '/api/reconciliation/preview':
-                    with tempfile.NamedTemporaryFile(suffix='.xlsx', delete=False) as temp:
-                        temp.write(body); temp_path = Path(temp.name)
-                    try: result = reconcile_workbook(store, temp_path)
-                    finally: temp_path.unlink(missing_ok=True)
-                    return self.respond(200, result)
-                if path == '/api/recovery/restore':
-                    with tempfile.NamedTemporaryFile(suffix='.zip',delete=False) as temp:
-                        temp.write(body); temp_path=Path(temp.name)
-                    try: result=restore_master_package(store,temp_path)
-                    finally: temp_path.unlink(missing_ok=True)
+                    with staged_upload(body, '.xlsx') as temp_path:
+                        result = reconcile_workbook(store, temp_path)
                     return self.respond(200,result)
                 if path in ('/api/excel/preview','/api/excel/recovery-preview'):
                     from .excel_io import preview_sync,preview_recovery
-                    with tempfile.NamedTemporaryFile(suffix='.xlsx',delete=False) as temp:
-                        temp.write(body);temp_path=Path(temp.name)
-                    try:result=(preview_sync if path=='/api/excel/preview' else preview_recovery)(store,temp_path)
-                    finally:temp_path.unlink(missing_ok=True)
+                    with staged_upload(body, '.xlsx') as temp_path:
+                        result=(preview_sync if path=='/api/excel/preview' else preview_recovery)(store,temp_path)
                     return self.respond(200,result)
                 if path in ('/api/import/preview', '/api/import/inspect'):
-                    with tempfile.NamedTemporaryFile(suffix='.xlsx',delete=False) as temp:
-                        temp.write(body); temp_path = Path(temp.name)
-                    try:
-                        # Invalidate earlier previews even if this upload or its
-                        # selection fails validation.
-                        invalidate_batches(store)
+                    # A failed replacement must not leave an older preview actionable.
+                    invalidate_batches(store)
+                    with staged_upload(body, '.xlsx') as temp_path:
                         if path.endswith('/inspect'):
                             result = inspect_workbook(temp_path)
                             with closing(sqlite3.connect(store.db_path)) as conn:
@@ -310,7 +330,6 @@ def create_server(store, port=0, *, diagnostics=None, verbose=False):
                             if selection is not None and not isinstance(selected, list):
                                 raise ValueError('Invalid tab selection')
                             result = preview_import(store, temp_path, selected_sheets=selected)
-                    finally: temp_path.unlink(missing_ok=True)
                     return self.respond(200,result)
                 data = json.loads(body)
                 if path == '/api/excel/export':
@@ -337,6 +356,7 @@ def create_server(store, port=0, *, diagnostics=None, verbose=False):
                 if path == '/api/consolidation/apply': return self.respond(200,apply_consolidation(store,data.get('preview_id'),data.get('revision'),data.get('choices'),data.get('evidence')))
                 if path == '/api/quality/query': return self.respond(200,query_quality(store,data))
                 if path == '/api/import/resume': return self.respond(200,resume_import(store,data.get('token')))
+                if path == '/api/register/export': return self.respond(200,query_register(store,data,export=True))
                 if path == '/api/register/query': return self.respond(200,query_register(store,data))
                 if path == '/api/bulk/named-year/candidates':
                     from .quality import named_year_candidates
@@ -428,8 +448,7 @@ def create_server(store, port=0, *, diagnostics=None, verbose=False):
                     return self.respond(200,store.save_asset(unquote(path.removeprefix('/api/assets/')),data['asset'],data['version']))
                 return self.respond(404,{'error':'Not found'})
             except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc: return self.respond(400,{'error':str(exc)})
-            except sqlite3.OperationalError:
-                return self.respond(503,{'error':'Database is busy or unavailable. Refresh and check the result before retrying.'})
+            except (OSError, sqlite3.OperationalError) as exc: return self.storage_error(exc)
             except Exception: return self.respond(500,{'error':'Unable to complete the request. Refresh and check the result before retrying.'})
         def log_message(self, format, *args): pass
     return ThreadingHTTPServer(('127.0.0.1',port),Handler)

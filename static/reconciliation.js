@@ -296,7 +296,7 @@ function updateReconBatchActions(){
  const pending=selectedReconUpdates().length;
  $('#recon-prepare-batch').disabled=eligible===0;
  $('#recon-review').disabled=pending===0;
- $('#recon-batch-status').textContent=reconRows.length?`${eligible} eligible date updates in the visible rows · ${pending} prepared items in the full batch.${eligible?' Prepare updates, then review and apply the batch.':reconDateInputNotice(reconRows)||' Open a review group below to see what needs attention.'}`:'Preview an inspection workbook to enable batch actions.';
+ $('#recon-batch-status').textContent=reconRows.length?`${eligible} eligible date ${eligible===1?'update':'updates'} in the visible rows · ${pending} prepared ${pending===1?'item':'items'} in the full batch.${eligible?' Prepare updates, then review and apply the batch.':reconDateInputNotice(reconRows)||' Open a review group below to see what needs attention.'}`:'Preview an inspection workbook to enable batch actions.';
 }
 function reconStatus(row){if(row.completed)return 'completed';if(row.excluded)return 'excluded';if(!row.chosen)return row.candidates?.length?'possible':'unmatched';if(!row.inspection_type)return 'scope_review';if(reconConflict(row))return 'conflict';if(row.confirmed&&Object.keys(row.changes||{}).length)return 'confirmed';if(Object.hasOwn(row,'next_month'))return reconBatchProposal(row).status;if(row.confirmed)return 'confirmed';if(row.candidates.length===1&&row.candidates[0].evidence.startsWith('Exact'))return reconComparison(row,reconAsset(row)).status;if(row.candidates.length)return 'possible';return 'unmatched'}
 function reconLabel(status){return {completed:'Completed · applied',not_done:'Not done · skipped',update_available:'Date update available',details_review:'Review remarks or service status',up_to_date:'Up to date',older:'Older inspection · skipped',needs_review:'Needs review',agree:'Dates agree · match suggested',different:'Date differences',incomplete:'Dates incomplete',unavailable:'Cannot compare',ready:'Ready to review',possible:'Choose suggested asset',unmatched:'Search for asset',scope_review:'Choose inspection type',conflict:'Conflict',confirmed:'Confirmed',excluded:'Excluded'}[status]||status}
@@ -586,7 +586,8 @@ $('#recon-dialog').addEventListener('change',()=>{reconDraftDirty=true});
 $('#recon-dialog').addEventListener('close',()=>{reconDraftDirty=false});
 $('#recon-dialog').addEventListener('cancel',event=>{event.preventDefault();closeReconDraft()});
 for(const id of ['recon-search','recon-status','recon-sheet','recon-family','recon-type','recon-year','recon-category','recon-comparison','recon-service-comparison','recon-remark-comparison'])$('#'+id).addEventListener(['recon-search','recon-year'].includes(id)?'input':'change',renderRecon);
-$('#recon-reset-filters').onclick=()=>{for(const id of ['recon-search','recon-status','recon-sheet','recon-family','recon-type','recon-year','recon-category','recon-comparison','recon-service-comparison','recon-remark-comparison'])$('#'+id).value='';renderRecon()};
+function resetReconFilters(){for(const id of ['recon-search','recon-status','recon-sheet','recon-family','recon-type','recon-year','recon-category','recon-comparison','recon-service-comparison','recon-remark-comparison'])$('#'+id).value=''}
+$('#recon-reset-filters').onclick=()=>{resetReconFilters();renderRecon()};
 function removeReconciliation(){
  if(!reconRows.length)return;
  if(!confirm('Remove this workbook comparison and its review decisions? Selected changes not yet applied will be discarded. The master database and applied changes will not be changed.'))return;
@@ -595,11 +596,35 @@ function removeReconciliation(){
  try{localStorage.setItem('inspection-recon-aliases',JSON.stringify(aliases));reconAliases=aliases}catch{aliasesRemoved=false}
  reconRows=[];reconWorkbookName='';reconMapping=null;renderReconMapping();reconApplyChoices=new Map();syncConfirmedReconHighlights([]);onlyConfirmedRecon=false;
  for(const id of ['recon-search','recon-status','recon-sheet','recon-family','recon-type','recon-year','recon-category','recon-comparison','recon-service-comparison','recon-remark-comparison'])$('#'+id).value='';
- $('#recon-file').value='';$('#recon-work').hidden=true;$('#recon-remove').hidden=true;$('#recon-view-confirmed').hidden=true;$('#recon-review').disabled=true;$('#recon-export').disabled=true;$('#recon-saved').textContent='';$('#recon-rows').replaceChildren();$('#recon-summary').replaceChildren();updateReconBatchActions();
+ $('#recon-file').value='';$('#recon-import').disabled=true;$('#recon-file-status').textContent='';$('#recon-work').hidden=true;$('#recon-remove').hidden=true;$('#recon-view-confirmed').hidden=true;$('#recon-review').disabled=true;$('#recon-export').disabled=true;$('#recon-saved').textContent='';$('#recon-rows').replaceChildren();$('#recon-summary').replaceChildren();updateReconBatchActions();
  message(aliasesRemoved?'Workbook comparison removed. The master was not changed.':'Workbook comparison removed, but saved match suggestions could not be cleared.',!aliasesRemoved);
 }
 $('#recon-remove').onclick=removeReconciliation;
-$('#recon-import').onclick=async()=>{const file=$('#recon-file').files[0];if(!file)return message('Select a campaign workbook first.',true);if(reconRows.length&&!confirm('Replace the saved reconciliation and its review decisions with this workbook?'))return;const button=$('#recon-import'),label=button.textContent;button.disabled=true;button.textContent='Comparing workbook…';$('#recon-remove').disabled=true;message('Reading campaign workbook and matching inspection items…');try{const result=await api('/api/reconciliation/preview',{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:await file.arrayBuffer()});reconRows=result.rows.map(r=>{const alias=reconAliases[reconKey(r)];if(alias&&assets.some(a=>a.id===alias)&&!r.candidates.some(c=>c.id===alias))r.candidates.push({id:alias,name:assets.find(a=>a.id===alias).name,evidence:'Previously confirmed for this item; review again'});const conflictingHistory=alias&&alias!==r.auto_asset_id&&assets.some(a=>a.id===alias&&active(a));const incoming=conflictingHistory?{...r,auto_asset_id:null,identity_issue:r.identity_issue||'The previously reviewed asset differs from the current suggestion. Confirm the asset again.'}:r;return {...incoming,chosen:automaticReconChoice(incoming),confirmed:false,excluded:false}});reconWorkbookName=file.name;reconMapping={columns:result.columns,unmapped:result.unmapped_columns};reconSelectOptions();$('#recon-work').hidden=false;$('#recon-export').disabled=false;persistReconciliation();renderRecon();message(`Compared ${reconRows.length} plan items from ${result.sheet}. No master records changed.`)}catch(err){message(err.message,true)}finally{button.textContent=label;button.disabled=false;$('#recon-remove').disabled=false}};
+$('#recon-file').onchange=()=>{
+ const file=$('#recon-file').files[0];
+ $('#recon-import').disabled=!file;
+ $('#recon-file-status').textContent=file&&reconRows.length
+  ? 'Showing '+reconWorkbookName+'. Preview '+file.name+' to replace this review.'
+  : '';
+};
+$('#recon-import').onclick=async()=>{const file=$('#recon-file').files[0];if(!file)return message('Select a campaign workbook first.',true);if(reconRows.length&&!confirm('Replace the saved reconciliation and its review decisions with this workbook?'))return;const button=$('#recon-import'),label=button.textContent;button.disabled=true;button.textContent='Comparing workbook…';
+ $('#recon-file').disabled=true;
+ $('#recon-work').inert=true;
+ $('.recon-batch-toolbar').inert=true;
+ $('#recon-file-status').textContent='Comparing '+file.name+'…';
+ $('#recon-remove').disabled=true;message('Reading campaign workbook and matching inspection items…');try{const result=await api('/api/reconciliation/preview',{method:'POST',headers:{'Content-Type':'application/octet-stream'},body:await file.arrayBuffer()});reconRows=result.rows.map(r=>{const alias=reconAliases[reconKey(r)];if(alias&&assets.some(a=>a.id===alias)&&!r.candidates.some(c=>c.id===alias))r.candidates.push({id:alias,name:assets.find(a=>a.id===alias).name,evidence:'Previously confirmed for this item; review again'});const conflictingHistory=alias&&alias!==r.auto_asset_id&&assets.some(a=>a.id===alias&&active(a));const incoming=conflictingHistory?{...r,auto_asset_id:null,identity_issue:r.identity_issue||'The previously reviewed asset differs from the current suggestion. Confirm the asset again.'}:r;return {...incoming,chosen:automaticReconChoice(incoming),confirmed:false,excluded:false}});reconWorkbookName=file.name;
+ $('#recon-file-status').textContent='';
+ reconApplyChoices=new Map();
+ resetReconFilters();
+ reconMapping={columns:result.columns,unmapped:result.unmapped_columns};reconSelectOptions();$('#recon-work').hidden=false;$('#recon-export').disabled=false;persistReconciliation();renderRecon();message(`Compared ${reconRows.length} plan ${reconRows.length===1?'item':'items'} from ${result.sheet}. No master records changed.`)}catch(err){
+  $('#recon-file-status').textContent='Could not compare '+file.name+'.'+(reconRows.length?' Current review: '+reconWorkbookName+'.':'');
+  message(err.message,true);
+ }finally{
+  $('#recon-file').disabled=false;
+  $('#recon-work').inert=false;
+  $('.recon-batch-toolbar').inert=false;
+  button.textContent=label;button.disabled=false;$('#recon-remove').disabled=false;
+ }};
 function reconciliationExportRows(missing=[]){
  const rows=[['Status','Source row','Identifier','Incoming item','Inspection type','Planned month','Matched asset ID','Matched asset','Master due month','Match evidence','Confirmed','Excluded','Master version at confirmation','Selected last inspection month','Selected next inspection month','Selected service status','Selected remark','Incoming last inspection month','Incoming scope & remarks','Incoming final remarks','Progress','Report','Incoming next due month','Incoming next due original','Completion status','Completion evidence','Applied changes','Applied remarks','Completed','Source sheet','Plan category','Identity evidence','Earlier next due reason','Shared cells']];
  for(const r of reconRows){const a=reconAsset(r),changes=r.changes||{};rows.push([reconLabel(reconStatus(r)),r.row,r.identifier,r.description,r.inspection_type||'',r.planned_month||'',a?.id||r.chosen||'',a?.name||'',reconDue(r,a),(r.candidates||[]).map(c=>c.evidence).join('; '),!!r.confirmed,!!r.excluded,r.version??'',changes.last_inspection_month??'',changes.next_inspection_month??'',changes.service_status_original??'',changes.remark??'',r.last_month||'',r.remarks||'',r.final_remarks||'',r.progress||'',r.report||'',r.next_month||'',r.next_original||'',r.completion_status||'unknown',JSON.stringify(r.completion_evidence||[]),JSON.stringify(r.appliedOverrides||{}),JSON.stringify(r.appliedRemarks||[]),!!r.completed,r.source_sheet||'',r.category||'',r.identity_review||'',r.earlier_due_reason||'',JSON.stringify(r.merged_source||{})])}

@@ -11,6 +11,68 @@ from inspection_app.server import create_server
 from inspection_app.store import Store
 
 class HttpInProcessTests(unittest.TestCase):
+    def test_unreadable_workbook_prompts_for_a_new_copy(self):
+        import re
+        _, page = self.request('GET', '/')
+        token = re.search(rb'name="app-token" content="([^"]+)"', page).group(1).decode()
+        headers = {'X-App-Token': token, 'Content-Type': 'application/octet-stream'}
+        for path in ('/api/import/inspect', '/api/import/preview', '/api/reconciliation/preview',
+                     '/api/excel/preview', '/api/excel/recovery-preview'):
+            with self.subTest(path=path):
+                status, body = self.request('POST', path, b'not a workbook', headers)
+                self.assertEqual(status, 400)
+                self.assertIn('save a new .xlsx copy', json.loads(body)['error'])
+
+    def test_failed_upload_removes_partial_file_and_rejects_previous_preview(self):
+        import errno, re
+        from test_legacy_import import flowlines
+        _, page = self.request('GET', '/')
+        token = re.search(rb'name="app-token" content="([^"]+)"', page).group(1).decode()
+        headers = {'X-App-Token': token}
+        source = Path(self.store.db_path).parent / 'original.xlsx'
+        flowlines(source)
+        status, body = self.request('POST','/api/import/preview',source.read_bytes(),headers)
+        self.assertEqual(status,200)
+        previous = json.loads(body)['token']
+        written = []
+        def fail_write(path, content):
+            written.append(path)
+            with path.open('wb') as stream:
+                stream.write(content[:2])
+            raise OSError(errno.ENOSPC, 'full')
+        with patch.object(Path,'write_bytes',fail_write):
+            status, body = self.request('POST','/api/import/preview',b'PK123',headers)
+        self.assertEqual(status,507)
+        self.assertIn('Storage is full',json.loads(body)['error'])
+        self.assertEqual(len(written),1)
+        self.assertFalse(written[0].parent.exists())
+        status, body = self.request('POST','/api/import/apply',json.dumps({'token':previous}).encode(),headers)
+        self.assertEqual(status,400)
+        self.assertEqual(json.loads(self.request('GET','/api/assets')[1]),[])
+
+    def test_folder_picker_cannot_save_over_a_reset_and_handles_permission_errors(self):
+        import re
+        _, page = self.request('GET', '/')
+        token = re.search(rb'name="app-token" content="([^"]+)"', page).group(1).decode()
+        headers = {'X-App-Token':token,'X-Data-Epoch':'initial'}
+        with patch('inspection_app.folder_picker.choose_folder',return_value='chosen'), \
+                patch('inspection_app.server.configure_backup_folder',side_effect=PermissionError()) as save:
+            with patch('inspection_app.server.data_epoch',side_effect=['initial','changed']):
+                status, body = self.request('POST','/api/backup-folder/browse',b'{}',headers)
+            self.assertEqual(status,400)
+            self.assertIn('Reload',json.loads(body)['error'])
+            save.assert_not_called()
+            status, body = self.request('POST','/api/backup-folder/browse',b'{}',headers)
+            self.assertEqual(status,503)
+            self.assertIn('permissions',json.loads(body)['error'])
+
+    def test_recovery_download_reports_disk_full(self):
+        import errno
+        with patch('inspection_app.server.export_master_package',side_effect=OSError(errno.ENOSPC,'full')):
+            status, body = self.request('GET','/api/recovery/export')
+        self.assertEqual(status,507)
+        self.assertIn('Storage is full',json.loads(body)['error'])
+
     def test_sheet_discovery_marks_empty_master_for_first_import_defaults(self):
         import re
         from test_legacy_import import flowlines
@@ -461,9 +523,9 @@ class HttpInProcessTests(unittest.TestCase):
             status, data = self.request('GET', '/')
         self.assertEqual(status, 200)
         page = data.decode('utf-8')
-        self.assertIn('◫', page)
-        self.assertIn('⇄', page)
-        self.assertIn('LOCAL WORKSPACE · ASSET INTEGRITY', page)
+        self.assertIn('☼ Light mode', page)
+        self.assertIn('All active assets →', page)
+        self.assertIn('January–December', page)
 
     def test_quality_verification_snapshot_and_recovery_routes_work_together(self):
         import re

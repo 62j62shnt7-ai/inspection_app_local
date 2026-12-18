@@ -1,10 +1,10 @@
 # Reliable master database candidate — 2 November 2026
 
-Implementation remains a testing candidate on `codex/reliable-master-database`. Accumulated source, tests and documentation were committed as `b9ccfa1` before the 2 November full review. No operational database was migrated for that review; existing distribution ZIPs were left uncommitted and untouched.
+The app remains a release candidate pending owner and deployment acceptance. See the [application review](application-review.md) for the latest workflow checks and remaining gates. Accumulated source, tests and documentation were committed as `b9ccfa1` before the 2 November full review. No operational database was migrated for that review; existing distribution ZIPs were left uncommitted and untouched.
 
-## Latest full review — 2 November 2026
+## Historical full review — 2 November 2026
 
-The [full review](app-review-2026-11-02.md) confirmed **one P1 and eight P2 findings**, all open. The P1 clears a newly imported independent inspection concern on an unrelated save and changes snapshot eligibility. Other findings concern stale mutation previews, duplicate new saves, cleanup restart after destination changes, corrupt-archive/legacy-backup recovery, retained workbook references/reviews and yearly export after reset. See the [fix plan](superpowers/plans/2026-11-02-app-review-fixes.md).
+The [full review](app-review-2026-11-02.md) confirmed **one P1 and eight P2 findings**. The [3 November repair record](app-review-2026-11-02.md#repair-verification--3-november-2026) maps each to a fix and regression test. Before the fix, an unrelated save could clear a newly imported independent inspection concern and change snapshot eligibility. Other findings concern stale mutation previews, duplicate new saves, cleanup restart after destination changes, corrupt-archive/legacy-backup recovery, retained workbook references/reviews and yearly export after reset. See the [fix plan](superpowers/plans/2026-11-02-app-review-fixes.md).
 
 Fresh baseline: **232 Python and 83 Node tests passed, zero skipped**. Python application/tool syntax and all four browser-script syntax checks passed. The disposable 10,000-asset benchmark measured register page/filter at 0.153/0.161 seconds and quality first/warm at 0.344/0.339 seconds on macOS arm64 / Python 3.14.6; this does not establish native Windows performance.
 
@@ -39,7 +39,7 @@ An independent reviewer reproduced six lifecycle defects; regression tests cover
 - Select the exact intended original Master Inspection Plan and agree its expected extraction/issue inventory. Run the documented lifecycle on a disposable copy; do not infer engineering corrections from validation results.
 - Observe the owner completing import, cleanup, verification, snapshot and recovery tasks without coaching; fix critical usability failures.
 - Complete keyboard/screen-reader, contrast, zoom/reflow and target-size acceptance across the full application. Responsive styling and focus indicators alone do not establish WCAG 2.2 AA.
-- Run the packaged candidate on native Windows and macOS launchers, including actual downloads/printing and unavailable/full/read-only backup destinations.
+- Repeat packaged checks on the specific deployment computers, including physical x64 Windows, real printer output and separate-device recovery. The [December checks](application-review.md) covered Windows 11 ARM in Parallels, the Mac launcher, downloads, Chrome PDF printing and disk-image failure tests on macOS.
 - Extend interruption/disk-failure testing beyond the covered atomic transactions, stale previews, checksum errors and unavailable-folder cases.
 - Complete integration/release review before merging or deploying. Committing this candidate does not constitute deployment, owner acceptance, or an operational migration.
 

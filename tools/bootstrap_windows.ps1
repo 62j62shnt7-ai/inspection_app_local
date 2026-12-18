@@ -62,6 +62,7 @@ try {
     @(
         'python314.zip'
         '.'
+        '..\..'
         'Lib\site-packages'
         'import site'
     ) | Set-Content -LiteralPath $pth.FullName -Encoding ASCII

@@ -8,6 +8,17 @@ import app
 
 
 class StartupTests(unittest.TestCase):
+    def test_no_browser_starts_with_an_isolated_directory_without_opening_a_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch('sys.argv',['app.py','--data',tmp,'--port','0','--no-browser']), \
+                    patch('app.create_server') as create, patch('app.threading.Timer') as timer, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(app.main(),0)
+                timer.assert_not_called()
+                create.return_value.serve_forever.assert_called_once()
+                create.return_value.server_close.assert_called_once()
+                self.assertTrue((Path(tmp)/'inspection_plan.db').is_file())
+
     def test_unwritable_data_directory_reports_error_without_traceback(self):
         with patch('sys.argv', ['app.py']), patch.object(Path, 'mkdir', side_effect=PermissionError('Access denied')):
             output = io.StringIO()

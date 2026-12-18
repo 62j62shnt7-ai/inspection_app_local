@@ -9,7 +9,7 @@ from .months import validate_month
 from .validation import scheduling_condition_present
 
 
-def read_summaries(conn):
+def read_summaries(conn, *, include_technical=False):
     rows=conn.execute("SELECT id,name,family,version,json_remove(details,'$.source_cells') FROM assets ORDER BY name COLLATE NOCASE")
     assets=[{**json.loads(raw),'id':a,'name':n,'family':f,'version':v} for a,n,f,v,raw in rows]
     from .scope import effective_scope
@@ -44,7 +44,8 @@ def read_summaries(conn):
             finding=next((f for f in findings if f['field']==field),None)
             if finding and (asset['id'],finding['rule_id'],field,issue_fingerprint(asset,finding)) in decisions:item['review_status']='Accepted exception'
             elif not finding and imported_date_item(asset,item):item['review_status']='Passed checks'
-    for asset in assets:asset.pop('technical_details',None)
+    if not include_technical:
+        for asset in assets:asset.pop('technical_details',None)
     return assets
 
 
@@ -130,19 +131,14 @@ def natural_key(value):
     return [(0,int(p)) if p.isdigit() else (1,p.casefold()) for p in re.split(r'(\d+)',value)]
 
 
-@serialized
-def query_register(store,filters):
-    if not isinstance(filters,dict):raise ValueError('Invalid register filters')
-    try:size=min(200,max(1,int(filters.get('size',100))));page=max(1,int(filters.get('page',1)))
-    except (TypeError,ValueError):raise ValueError('Invalid register page')
+def filter_register(assets,filters):
+    """Use the same scope and stable ordering for pages and reports."""
     filters=dict(filters)
     if filters.get('due') and not filters.get('current'):filters['current']=date.today().strftime('%Y-%m')
     if filters.get('ids') is not None:
         if not isinstance(filters['ids'],list) or any(not isinstance(i,str) for i in filters['ids']):raise ValueError('Invalid asset scope')
         filters['ids']=set(filters['ids'])
-    with closing(sqlite3.connect(store.db_path)) as conn:
-        rows=[a for a in read_summaries(conn) if matches_summary(a,filters)]
-        revision=conn.execute('SELECT value FROM version_clock WHERE id=1').fetchone()[0]
+    rows=[a for a in assets if matches_summary(a,filters)]
     sort=filters.get('sort')
     if sort:
         if sort not in ('name','tag_original','source_sheet','service_status_original'):
@@ -156,6 +152,21 @@ def query_register(store,filters):
     if group:
         if group not in ('source_sheet','plant','field','pack_original','location_from'):raise ValueError('Invalid register grouping')
         rows.sort(key=lambda a:(not bool(str(a.get(group) or '').strip()),natural_key(str(a.get(group) or '').strip())))
+    return rows
+
+
+@serialized
+def query_register(store,filters,*,export=False):
+    if not isinstance(filters,dict):raise ValueError('Invalid register filters')
+    try:size=min(200,max(1,int(filters.get('size',100))));page=max(1,int(filters.get('page',1)))
+    except (TypeError,ValueError):raise ValueError('Invalid register page')
+    with closing(sqlite3.connect(store.db_path)) as conn:
+        conn.execute("BEGIN")
+        assets=read_summaries(conn)
+        revision=conn.execute('SELECT value FROM version_clock WHERE id=1').fetchone()[0]
+    rows=filter_register(assets,filters)
+    if export:
+        return {'rows':[browser_summary(a) for a in rows],'revision':revision}
     total=len(rows);pages=max(1,(total+size-1)//size);page=min(page,pages)
     visible = rows[(page-1)*size:page*size]
     if filters.get('compact') is True:

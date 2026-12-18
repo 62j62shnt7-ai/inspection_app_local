@@ -68,7 +68,10 @@ async function applyStoredCleanup(){
   if(result.reload_required){clearStoredBrowserData(localStorage,sessionStorage);sessionStorage.setItem('inspection-cleanup-result','Working data reset. Backups retained. Recovery saved: '+result.recovery+(result.warning?' '+result.warning:''));editorDirty=false;location.reload();return}
   $('#stored-delete-dialog').close();storedDeletionPreview=null;selectedAssets.clear();resetImportState(true);
   if(editing?.id&&preview.category==='assets'&&preview.ids.includes(editing.id)){$('#editor').close();editing=null;editorDirty=false}
-  await load();await Promise.all([loadStoredData(),loadImportHistory(),loadStagedImports(),loadBackups(),loadBackupStatus(),loadSnapshots()]);
+  await load();
+  if(activeView==='assets')await renderAssets();
+  if(activeView==='quality')await loadQuality();
+  await Promise.all([loadStoredData(),loadImportHistory(),loadStagedImports(),loadBackups(),loadBackupStatus(),loadSnapshots()]);
   message('Selected data removed.'+(result.recovery?' Recovery saved: '+result.recovery:'')+(result.warning?' '+result.warning:''),!!result.warning);
  }catch(error){$('#stored-delete-error').textContent=error.message}
  finally{$('#stored-delete-cancel').disabled=false;button.disabled=!cleanupConfirmationMatches(storedDeletionPreview,$('#stored-delete-confirmation').value)}

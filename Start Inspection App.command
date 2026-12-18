@@ -9,7 +9,7 @@ if [ ! -x "$PYTHON" ]; then
   read -r -p 'Press Enter to close.'
   exit 1
 fi
-"$PYTHON" app.py
+"$PYTHON" app.py "$@"
 status=$?
 if [ "$status" -ne 0 ]; then
   printf '\nThe app could not start. Check the error above.\n'

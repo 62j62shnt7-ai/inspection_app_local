@@ -166,6 +166,24 @@ class QualityTests(unittest.TestCase):
         self.store.save_asset(asset['id'],asset,asset['version'])
         self.assertEqual(next(i for i in scan_quality(self.store)['issues'] if i['rule_id']=='chronology')['state'],'open')
 
+    def test_issue_search_includes_asset_and_tag_and_keeps_snapshot_totals(self):
+        from inspection_app.quality import query_quality
+        for n in range(4):
+            self.store.save_asset(None,{'name':f'Transfer pump {n}','family':'Flowline',
+                'tag_original':f'AG-{n}T','record_status':'Active'},None)
+        for term in ('Transfer Pump 2', 'AG-2T', 'ag 2t applicability'):
+            with self.subTest(term=term):
+                result=query_quality(self.store,{'size':1,'search':term,'page':3,'excluded_page':2,'compact':True})
+                self.assertEqual(result['quality']['filtered_issue_count'],1)
+                self.assertEqual(result['pages'],1)
+                self.assertEqual(result['page'],1)
+                self.assertEqual(result['readiness']['excluded_count'],4)
+                self.assertEqual(result['readiness']['excluded_page'],2)
+                self.assertEqual(result['readiness']['excluded_pages'],4)
+                self.assertEqual(len(result['readiness']['excluded']),1)
+                self.assertNotIn('eligible',result['readiness'])
+        self.assertEqual(query_quality(self.store,{'severity':'warning','search':'pump'})['quality']['filtered_issue_count'],0)
+
     def test_paginated_workbench_keeps_whole_master_exclusion_count(self):
         from inspection_app.quality import query_quality
         for n in range(3):self.store.save_asset(None,{'name':'Asset '+str(n),'family':'Flowline'},None)

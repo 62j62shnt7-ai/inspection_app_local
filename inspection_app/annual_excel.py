@@ -7,7 +7,6 @@ Pending scope decisions are reported separately from scheduled obligations.
 from calendar import month_abbr, month_name
 from contextlib import closing
 from datetime import date, datetime, timezone
-import json
 import os
 import re
 from pathlib import Path
@@ -23,7 +22,7 @@ from openpyxl.worksheet.views import Selection
 from openpyxl.utils import get_column_letter
 
 from .months import due_bucket, validate_month
-from .register import read_summaries, matches_summary
+from .register import read_summaries, filter_register
 from .store import serialized
 
 from .excel_style import NAVY, BLUE, RED, configure_month_chart
@@ -51,7 +50,7 @@ def _options(options, require_year=True):
     if result['inspection_type'] not in ('', 'OSI', 'Internal'):
         raise ValueError('Inspection type must be OSI, Internal, or both')
     result['reference_month'] = validate_month(options.get('reference_month') or date.today().strftime('%Y-%m'))
-    for key, default in [('include_overdue', True), ('include_unscheduled', True),
+    for key, default in [('include_overdue', True), ('include_prior', False), ('include_unscheduled', True),
                          ('monthly_sheets', False), ('include_summary', True)]:
         result[key] = options.get(key, default)
         if not isinstance(result[key], bool): raise ValueError(key+' must be true or false')
@@ -61,12 +60,12 @@ def _options(options, require_year=True):
     return result
 
 
-def _snapshot(store):
+def _snapshot(store, *, include_technical=False):
     # Derived review statuses and accepted exceptions are exactly those used by
     # the application's register; source evidence remains in SQLite unchanged.
     with closing(sqlite3.connect(store.db_path)) as conn:
         conn.execute('BEGIN')
-        return read_summaries(conn)
+        return read_summaries(conn, include_technical=include_technical)
 
 
 def _in_scope(asset, options, include_archived=False):
@@ -89,7 +88,22 @@ def _scope_text(options):
               ('Tag / equipment search', options['tag'] or 'All'), ('Source sheet', options['source_sheet'] or 'All')]
     if options.get('_asset_report'):fields=fields[3:]
     scope = '; '.join(key+': '+value for key, value in fields)
-    if options.get('filters'): scope += '; Register filters: '+json.dumps(options['filters'],ensure_ascii=False,sort_keys=True)
+    if options.get('filters'):
+        filters = dict(options['filters'])
+        ids = filters.pop('ids', None)
+        if ids is not None:
+            scope += f'; Limited to {len(set(ids))} asset IDs'
+        for key, label in [('status','Status'), ('search','Search'), ('sheet','Sheet'),
+                           ('family','Family'), ('service','Service'), ('due','Due'),
+                           ('review','Review'), ('group','Group'), ('sort','Order')]:
+            if filters.get(key):
+                scope += f'; {label}: {filters[key]}'
+                if key == 'sort' and filters.get('descending'):
+                    scope += ' (descending)'
+        if filters.get('due'):
+            scope += f"; Reference: {filters.get('current') or date.today().strftime('%Y-%m')}"
+            if filters.get('end'):
+                scope += f"; Through: {filters['end']}"
     return scope
 
 
@@ -111,7 +125,7 @@ def _record(asset, inspection, status, planned):
             inspection.get('inspection_id')]
 
 
-def planning_records(assets, options):
+def planning_records(assets, options, *, earlier=None):
     """Return scheduled, overdue, unresolved records and reconciled monthly counts."""
     scheduled, overdue, unresolved = [], [], []
     year = f"{options['year']:04d}"
@@ -128,9 +142,13 @@ def planning_records(assets, options):
                 unresolved.append(_record(asset, inspection, 'Needs review', None))
                 continue
             bucket = due_bucket(due, options['reference_month'], True, False)
-            if due and due[:4] == year:
+            if due:
                 status = 'Overdue' if bucket == 'overdue' else 'Due this month' if bucket == 'due_this_month' else 'Scheduled'
-                scheduled.append(_record(asset, inspection, status, due))
+                if due[:4] == year:
+                    scheduled.append(_record(asset, inspection, status, due))
+                elif earlier is not None and due[:4] < year:
+                    # Carry-over follows the selected plan year, independent of today's overdue status.
+                    earlier.append(_record(asset, inspection, status, None))
             if bucket == 'overdue': overdue.append(_record(asset, inspection, 'Overdue', None))
             if bucket == 'undated':
                 unresolved.append(_record(asset, inspection, 'Condition-based / undated', None))
@@ -254,6 +272,8 @@ def _overview(book, options, scheduled, overdue, unresolved, distribution, title
     ws.add_chart(chart,'F13')
     _text(ws,27,1,'Overdue totals use the reference month; obligations become overdue only after their due month ends.')
     _text(ws,28,1,'Prior-year overdue obligations remain outside selected-year totals. Current-year overdue may appear in both registers.')
+    if options['include_prior']:
+        _text(ws,28,1,'Earlier inspections are listed separately when present. They are excluded from the selected year totals.')
     _text(ws,29,1,'Undated inspections and pending scope reviews are excluded from scheduled totals. Counts are independent inspections.')
     _text(ws,30,1,'Optional detail-sheet exclusions do not change the overview KPI scope.')
     for row in range(27,31):
@@ -271,7 +291,8 @@ def _notes(book, options):
           ['Scope',_scope_text(options)],
           ['Scheduling','Only applicable inspections on active assets with a current valid next month and no current inspection review blocker enter the schedule.'],
           ['Month precision','YYYY-MM. An inspection is overdue only when its due month is earlier than the reference month.'],
-          ['Overdue separation','The selected-year register excludes all previous-year obligations. The overdue register covers all prior due months in scope; current-year overdue can appear in both.'],
+          ['Earlier inspections','Due before the selected year. The planning status uses the reference month.' if options['include_prior'] else 'Excluded from the selected-year register.'],
+          ['Overdue register','Includes all inspections due before the reference month when present.' if options['include_overdue'] else 'Separate overdue register omitted. Overview counts still use the reference month.'],
           ['Undated / review','Includes undated obligations, review findings and pending scope decisions. Pending scope is not a confirmed obligation. Unknown dates are never treated as overdue.'],
           ['Service conditions','Raw service text and recorded conditions are preserved. Applicability and archive status follow current application logic; no engineering exclusion is inferred from free text.'],
           ['Source evidence','Available sheet and row references are shown. This report is not a source archive or a full database recovery artifact.'],
@@ -351,14 +372,19 @@ def _source_plan_tabs(book, options, assets, records):
 def export_annual_workbook(store,path,options=None):
     """Export a professional standalone annual snapshot; no full workbook needed."""
     options=_options(options)
-    assets = _snapshot(store)
-    scheduled,overdue,unresolved,distribution=planning_records(assets,options)
+    assets = _snapshot(store, include_technical=True)
+    earlier = []
+    scheduled,overdue,unresolved,distribution=planning_records(
+        assets, options, earlier=earlier if options['include_prior'] else None)
+    earlier.sort(key=lambda row: (row[7], row[0], row[5]))
     book=Workbook();book.remove(book.active)
     _overview(book,options,scheduled,overdue,unresolved,distribution)
     _table(book,'02 - Master Annual Plan',f"Master Annual Inspection Plan · {options['year']}",options,HEADERS,scheduled,WIDTHS)
     if options['include_summary']:
         _table(book,'03 - Monthly Schedule',f"Monthly Inspection Schedule · {options['year']}",options,
                ['Month','OSI','Internal','Total'],distribution,[28,18,18,18])
+    if earlier:
+        _table(book,'04 - Earlier Inspections',f"Inspections due before {options['year']}",options,HEADERS,earlier,WIDTHS)
     if options['include_overdue'] and overdue:
         _table(book,'04 - Overdue Inspections','Outstanding Overdue Inspections',options,HEADERS,overdue,WIDTHS)
     if options['include_unscheduled'] and unresolved:
@@ -369,7 +395,7 @@ def export_annual_workbook(store,path,options=None):
             rows=[r for r in scheduled if r[8]==f"{options['year']:04d}-{month:02d}"]
             _table(book,month_abbr[month],f"{month_name[month]} {options['year']} · {len(rows)} scheduled obligations",
                    options,HEADERS,rows,WIDTHS)
-    records = scheduled + (overdue if options['include_overdue'] else []) + (unresolved if options['include_unscheduled'] else [])
+    records = scheduled + earlier + (overdue if options['include_overdue'] else []) + (unresolved if options['include_unscheduled'] else [])
     _source_plan_tabs(book, options, assets, records)
     _metadata(book,'annual_report',options,len(scheduled))
     return _save(book,path)
@@ -384,11 +410,8 @@ def export_filtered_workbook(store,path,options=None):
     if filters is not None and not isinstance(filters,dict):raise ValueError('Register filters must be an object')
     include_archived=bool(filters and filters.get('status') in ('all','archived'))
     assets=[a for a in _snapshot(store) if _in_scope(a,options,include_archived)]
-    # Also accept the application's existing register filters for direct export.
-    filters=options.get('filters')
     if filters is not None:
-        if not isinstance(filters,dict):raise ValueError('Register filters must be an object')
-        assets=[a for a in assets if matches_summary(a,filters)]
+        assets=filter_register(assets,filters)
     rows=[[a['id'],a.get('tag_original'),a.get('asset_number_original'),a['name'],a['family'],a.get('location_from'),
            a.get('field'),a.get('plant'),a.get('service_status_original'),a.get('record_status','Active'),
            a.get('source_sheet'),a.get('source_row'),a.get('quality_status'),

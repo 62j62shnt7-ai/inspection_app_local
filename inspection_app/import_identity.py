@@ -109,6 +109,9 @@ def match_legacy(store, data, resolutions=None):
             narrowed = candidates & exact_index.get(exact, set())
             if narrowed: candidates = narrowed
         reasons = []
+        if (asset.get('source_sheet') == 'WD-33 Piping'
+                and normalized(asset.get('service_status_original')) in ('move to sl', 'moved to sl')):
+            reasons.append('Source says Move to SL. Verify whether the line is registered elsewhere; keep separate or skip if appropriate.')
         if (matches and not candidates) or len(candidates) > 1:
             reasons.append('More than one possible match, or identifiers disagree.')
         target = next(iter(candidates)) if len(candidates) == 1 else None

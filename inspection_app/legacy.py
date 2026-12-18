@@ -10,7 +10,7 @@ import re
 import warnings
 
 import openpyxl
-from openpyxl.utils import get_column_letter
+from openpyxl.utils import column_index_from_string, get_column_letter
 from openpyxl.reader.excel import ExcelReader
 
 
@@ -88,7 +88,7 @@ def date_status(value, last=False):
     return str(value).strip() if value is not None else 'Undated'
 
 
-def find_header(sheet, fields):
+def find_header(sheet, fields, *, required=True):
     # All mapped headings must remain in their verified columns. Multi-row TL/GL
     # headings are explicitly checked; moved/unknown layouts are rejected.
     checks = [(f['source_column'], f['source_heading']) for f in fields
@@ -102,16 +102,73 @@ def find_header(sheet, fields):
                     continue
                 return n + 1
             return n
-    raise ValueError(f'{sheet.title}: unsupported header layout; expected the original columns. Exclude this tab or restore its headings.')
+    if required:
+        raise ValueError(f'{sheet.title}: unsupported header layout; expected the original columns. Exclude this tab or restore its headings.')
 
 
-def is_asset(name, values):
+def sheet_layout(sheet):
+    fields = LAYOUTS[sheet.title]
+    code, family, mapping, inspections = CONFIG[sheet.title]
+    header = find_header(sheet, fields, required=False)
+    shifted = sheet.title in ('WD-33 Piping', 'EPFs')
+    if shifted:
+        def left(column):
+            return get_column_letter(column_index_from_string(column) - 1)
+        alternate = [{**f, 'source_column': left(f['source_column'])} for f in fields]
+        alternate_header = find_header(sheet, alternate, required=False)
+        if alternate_header and header:
+            raise ValueError(f'{sheet.title}: mixed column layouts; use one consistent table layout.')
+        if alternate_header:
+            return (alternate_header, alternate, code, family,
+                    {left(c): v for c, v in mapping.items()},
+                    [(kind, left(last), left(nxt)) for kind, last, nxt in inspections], True)
+    if not header:
+        # Keep the existing user-facing error for unsupported headers.
+        find_header(sheet, fields)
+    return header, fields, code, family, mapping, inspections, False
+
+
+def asset_sequence(value):
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)) or bool(
+        re.fullmatch(r'(?:\d+[a-z]?(?:\.\d+)?|xx)', str(value or '').strip(), re.I))
+
+
+def epf_area(value):
+    return isinstance(value, str) and bool(re.fullmatch(
+        r'[^:]{1,60}\s+(?:EPF|Area)', value.strip(), re.I))
+
+
+def separator_component(group, item):
+    # A known separator pack and a bounded equipment label, not arbitrary
+    # prose in an Item cell. Other unnumbered rows still go to coverage review.
+    return bool(re.fullmatch(r'pack\s+\d+\s*[-–—]\s*sep\.?\s*\d+\s+piping',
+                             normalized(group)) and re.fullmatch(
+        r'(?:inlet line to sep[- .]*\d+|oil outlet line|automatic drain line|'
+        r'manual drain line|srv line to flare|outlet gas line to gas plant)',
+        normalized(item)))
+
+
+def is_asset(name, values, *, shifted=False, group=None):
     def v(col): return values.get(col)
     if name == 'Vessels & TKs': return any(v(c) not in (None, '') for c in ('G', 'H', 'I', 'J'))
     if name == 'FLs': return bool(v('A'))
     if name == 'TLs': return bool(v('D'))
     if name == 'MFDs': return bool(v('B')) and (isinstance(v('A'), (int, float)) or any(v(c) is not None for c in ('G', 'H')))
-    return bool(v('C')) and (isinstance(v('B'), (int, float)) or bool(re.fullmatch(r'(?:\d+[a-z]?(?:\.\d+)?|xx)', str(v('B') or '').strip(), re.I)))
+    if shifted:
+        item = v('B')
+        if not isinstance(item, str) or not item.strip() or heading(item) == 'item':
+            return False
+        if asset_sequence(v('A')):
+            return True
+        # In WD-33 the unnumbered lines carry independent evidence in
+        # dedicated columns. Keep narrative rows without that evidence out.
+        return (name == 'WD-33 Piping' and not normalized(v('A'))
+                and normalized(v('C')) == 'yes' and bool(normalized(v('D')))
+                and isinstance(v('H'), (date, datetime)) and bool(parse_month(v('H')))
+                and date_status(v('I')) == 'Awaiting evaluation')
+    if name == 'OP Piping' and not normalized(v('B')) and separator_component(group, v('C')):
+        return True
+    return bool(v('C')) and asset_sequence(v('B'))
 
 
 def read_legacy(path, selected_sheets=None, *, workbook_info=None):
@@ -157,19 +214,21 @@ def read_legacy(path, selected_sheets=None, *, workbook_info=None):
                     for cell in cells:
                         if cell.value is not None and cell.coordinate in formula_addresses:
                             values_by_cell[cell.coordinate] = cell.value
-            fields = LAYOUTS.get(name, [])
-            header = find_header(sheet, fields) if name in CONFIG else sheet.max_row
+            header, fields, shifted = sheet.max_row, [], False
+            if name in CONFIG:
+                header, fields, code, family, mapping, inspections, shifted = sheet_layout(sheet)
             start_assets, start_inspections = len(data['Assets']), len(data['Inspection Plan'])
             if name in CONFIG:
-                code, family, mapping, inspections = CONFIG[name]
                 data['Field Map'].extend({'source_sheet': name, **f, 'preservation': 'Selected original cells preserved in Source Cells'} for f in fields)
             parent = group = None
+            area_col = 'A' if shifted else 'E'
             if name == 'EPFs':
                 # Area titles precede each repeated table; "MOP" is a pressure
                 # heading, never an area. The first title precedes the header.
                 for pre_row in sheet.iter_rows(max_row=header - 1):
-                    title = pre_row[4].value if len(pre_row) > 4 else None
-                    if title: group = str(title)
+                    title = pre_row[column_index_from_string(area_col) - 1].value
+                    if title and (not shifted or epf_area(title)):
+                        group = str(title)
             group_notes = []
             # Propagate explicitly merged data cells only, never arbitrary blanks.
             merged = {}
@@ -192,13 +251,19 @@ def read_legacy(path, selected_sheets=None, *, workbook_info=None):
                     values[get_column_letter(cell.column)] = values_by_cell.get(coordinate)
                 asset = None
                 repeated_header = name in CONFIG and n > header and any(heading(values.get(c)) == heading(label) for c, label in [('C', 'Item'), ('G', 'Asset Name'), ('A', 'Well'), ('D', 'Pipeline Name'), ('C', 'Gas Lift Line')])
+                if shifted and n > header:
+                    repeated_header = repeated_header or (heading(values.get('A')) == 'no'
+                                                          and heading(values.get('B')) == 'item')
                 if repeated_header or n in section_rows:row_kind='context'
-                if name in CONFIG and n > header and n not in section_rows and not repeated_header and is_asset(name, values):
+                if name in CONFIG and n > header and n not in section_rows and not repeated_header and is_asset(name, values, shifted=shifted, group=group):
                     row_kind='asset'
                     asset_id = f'A{code:02d}-{n:04d}'
                     asset = {'asset_id': asset_id, 'asset_family': family, 'record_status': 'Active', 'source_sheet': name, 'source_row': n, 'parent_group': parent, 'source_group': group}
                     asset.update({key: original(values.get(col)) for col, key in mapping.items()})
                     if name == 'EPFs': asset['location_from'] = group
+                    if (name == 'Vessels & TKs' and not normalized(asset.get('asset_description'))
+                            and normalized(asset.get('oracle_description')) not in ('', 'na', 'n/a', '??', '-')):
+                        asset['asset_description'] = asset['oracle_description']
                     data['Assets'].append(asset)
                     for kind, last_col, next_col in inspections:
                         last, nxt = values.get(last_col), values.get(next_col)
@@ -233,15 +298,21 @@ def read_legacy(path, selected_sheets=None, *, workbook_info=None):
                         data['Notes & Actions'].append({**note, 'asset_id': asset_id, 'note_id': f'{asset_id}-section-{note["source_cell"]}'})
                 elif name in CONFIG and n > header and not repeated_header:
                     label = values.get('B')
-                    if name in ('OP Piping', 'GP Piping', 'Turbines Piping') and isinstance(label, str) and label.strip():
+                    item = values_by_cell.get(f'C{n}')
+                    if (name in ('OP Piping', 'GP Piping', 'Turbines Piping')
+                            and isinstance(label, str) and label.strip()
+                            and (not normalized(item) or normalized(item) == normalized(label))):
                         row_kind='context'
                         group = label
                         if re.match(r'\s*PACK\s*\d+(?:\s|[-—]|$)', label, re.I): parent = label
                         group_notes = [{'source_sheet': name, 'source_cell': f'B{n}', 'note_type': 'Section note', 'note_text': label}]
-                    elif name == 'EPFs' and values.get('E') and not values.get('C') and n > header:
+                    elif name == 'EPFs' and (
+                            shifted and epf_area(values_by_cell.get(f'A{n}'))
+                            and not normalized(values_by_cell.get(f'B{n}'))
+                            or not shifted and values.get('E') and not values.get('C')):
                         row_kind='context'
-                        group = str(values['E'])
-                        group_notes = [{'source_sheet': name, 'source_cell': f'E{n}', 'note_type': 'Section note', 'note_text': group}]
+                        group = str(values[area_col])
+                        group_notes = [{'source_sheet': name, 'source_cell': f'{area_col}{n}', 'note_type': 'Section note', 'note_text': group}]
                 # Keep all populated cells/comments, including headings, reference tabs,
                 # and unclassified notes, without pretending they describe assets.
                 if any(cell.value is not None or cell.comment is not None for cell in row):coverage.append({'row':n,'classification':row_kind})

@@ -288,4 +288,89 @@ class LegacyImportTests(unittest.TestCase):
         self.assertIsNone(section['asset_id'])
 
 
+
+class AlternatePipingLayoutTests(unittest.TestCase):
+    def test_shifted_wd_imports_identified_rows_but_keeps_notes_out(self):
+        from inspection_app.legacy import read_legacy
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'source.xlsx'
+            book = openpyxl.Workbook()
+            sheet = book.active
+            sheet.title = 'WD-33 Piping'
+            sheet.append(['Area heading'])
+            sheet.append(['NO', 'Item', 'In service?', 'Area', 'Pack#', 'MOP',
+                          'ESD or Switch Set press', 'Last Inspection', 'Next Inspection', 'Remarks'])
+            sheet.append([None, 'Test line from vessel to header', 'Yes', 'Area A',
+                          None, None, None, datetime(2026, 12, 1), 'W/Evaluation'])
+            sheet.append([None, 'Reminder to update the piping list'])
+            sheet.append([2, 'Test transfer line', 'Move to SL', 'Area B'])
+            sheet.append([3])
+            book.save(path)
+            book.close()
+            data, info = read_legacy(path)
+            self.assertEqual([a['source_row'] for a in data['Assets']], [3, 5])
+            self.assertEqual(info['sheet_summary'][0]['unclassified_rows'], [4, 6])
+            item = data['Inspection Plan'][0]
+            self.assertEqual((item['last_source_cell'], item['next_source_cell']), ('H3', 'I3'))
+            self.assertEqual(item['last_inspection_month'], '2026-12')
+            self.assertEqual(item['scheduling_condition'], 'Awaiting evaluation')
+            self.assertIsNone(item['next_inspection_month'])
+            store = Store(Path(d) / 'test.db')
+            p = preview_import(store, path)
+            self.assertEqual([(c['source_row'], c['resolved']) for c in p['conflicts']], [(5, False)])
+            self.assertIn('Move to SL', p['conflicts'][0]['reasons'][0])
+
+    def test_shifted_epfs_keep_area_names_and_ignore_non_equipment(self):
+        from inspection_app.legacy import read_legacy
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'source.xlsx'
+            book = openpyxl.Workbook()
+            sheet = book.active
+            sheet.title = 'EPFs'
+            header = ['NO', 'Item', 'In service?', 'MOP', 'ESD or Switch Set press',
+                      'Last Insp Date', 'Next Insp Date', 'Remarks']
+            sheet.append(['First Area'])
+            sheet.append(header)
+            sheet.append([1, 'First inlet line', 'Yes'])
+            sheet.append([2])
+            sheet.append(['Second EPF'])
+            sheet.merge_cells('A5:H5')
+            sheet.append(header)
+            sheet.append([1, 'Second inlet line', 'Yes', 120, None,
+                          datetime(2026, 1, 1), datetime(2027, 1, 1)])
+            sheet.append([None, 'Review notes, not equipment'])
+            book.save(path)
+            book.close()
+            data, info = read_legacy(path)
+            self.assertEqual([(a['source_row'], a['location_from']) for a in data['Assets']],
+                             [(3, 'First Area'), (7, 'Second EPF')])
+            self.assertEqual(info['sheet_summary'][0]['unclassified_rows'], [4, 8])
+            self.assertEqual(data['Inspection Plan'][1]['next_source_cell'], 'G7')
+
+    def test_separator_components_import_without_promoting_other_free_text(self):
+        from inspection_app.legacy import LAYOUTS, read_legacy
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'source.xlsx'
+            book = openpyxl.Workbook()
+            sheet = book.active
+            sheet.title = 'OP Piping'
+            for f in LAYOUTS[sheet.title]:
+                if f['source_heading'] and not f['source_heading'].startswith('Column '):
+                    sheet[f['source_column'] + '1'] = f['source_heading']
+            sheet['B2'] = 'PACK 5 - Sep. 100 Piping'
+            sheet['C3'] = 'Automatic Drain Line'
+            sheet['C4'] = 'Review notes before next visit'
+            sheet['B5'] = 'P-005'
+            sheet['C5'] = 'Line with nonstandard report ID'
+            sheet['G5'] = datetime(2026, 1, 1)
+            sheet['B6'] = 1
+            sheet['C6'] = 'Another confirmed line'
+            book.save(path)
+            book.close()
+            data, info = read_legacy(path)
+            self.assertEqual([a['source_row'] for a in data['Assets']], [3, 6])
+            self.assertEqual({a['source_group'] for a in data['Assets']}, {'PACK 5 - Sep. 100 Piping'})
+            self.assertEqual(info['sheet_summary'][0]['unclassified_rows'], [4, 5])
+
+
 if __name__ == '__main__': unittest.main()
